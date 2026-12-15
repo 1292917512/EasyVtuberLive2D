@@ -1,0 +1,30 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Task outputs, local caches & weights (never commit job data into skill repo)
+job/
+jobs/
+tmp/
+*.psd
+*.moc3
+*.npz
+*.pt
+*.pth
+*.onnx
+live2dcubismcore.min.js
+
+# Secrets & OS metadata
+.env
+.env.*
+.DS_Store
+Thumbs.db
