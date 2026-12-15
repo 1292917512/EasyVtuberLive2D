@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://cohub.live/yuyuyzl/easyvtuber/w/easyvtuber-live2d"><strong>👉 在线交互展示 &amp; 8 角色 60FPS 实测库（含 42 层 PSD 实时掀刘海/爆炸检视）</strong></a>
+  <a href="https://cohub.live/yuyuyzl/easyvtuber/w/easyvtuber-live2d"><strong>👉 在线实时试玩原生 .moc3 模型（零 SDK WebGL2 交互台：Lyra / Cathead / Classic + 42 层 PSD 透视拆解）</strong></a>
 </p>
 
 ![EasyVtuberLive2D 8-Character Native Live2D Showcase](./assets/showcase_banner.jpg)
@@ -169,4 +169,4 @@ EasyVtuberLive2D/
 1. **A 4K (`3328×4992` or `4096×4096`) 40+ layer PSD** with full occlusion inpainting (clean shadow-free bare forehead under bangs, native dual-reference eyebrows, `C+` 3-part eye rig, and solid collar-neck-shirt overlap sandwiches);
 2. **A genuine, zero-AI-VRAM native Live2D `.moc3` VTube Studio model**, distilled offline from THA4 `mode_07` non-rigid 9-axis deformations and compiled with 4-stage Bernstein long-hair wave inertia (`~233ms` tip lag), differential jelly eye highlights, blink lid-flick, and VTS 5-vowel (`A/I/U/E/O`) lip-sync.
 
-Explore the interactive 42-layer PSD exploder and 8-character 60FPS Core showcase here: **[Live Showcase on Cohub](https://cohub.live/yuyuyzl/easyvtuber/w/easyvtuber-live2d)**.
+Explore the browser-native Zero-SDK WebGL2 live `.moc3` interactive stage (Lyra, Cathead, Classic), 42-layer PSD exploder, and 9-character 60FPS Core showcase here: **[Live Interactive Showcase on Cohub](https://cohub.live/yuyuyzl/easyvtuber/w/easyvtuber-live2d)**.
