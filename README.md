@@ -64,7 +64,7 @@
 
 ### 1. 安装 Skill 到你的 Agent 环境
 
-支持 [Cohub](https://cohub.live)、Claude Code、Codex、Cursor、Antigravity 等所有兼容 `SKILL.md` 的 Agent 环境：
+支持 [Cohub](https://cohub.live/referrals/EoudvMvjZZXj)、Claude Code、Codex、Cursor、Antigravity 等所有兼容 `SKILL.md` 的 Agent 环境：
 
 ```bash
 # 方式 A：直接克隆至工作区 .agents/skills 目录
@@ -108,9 +108,9 @@ python .agents/skills/easyvtuber-live2d/scripts/test_v9.py
 
 > **无本地独显用户的远程 GPU / Colab 桥接**：`P2` 蒸馏与 `P1`/`P3` 天然解耦。轻薄本用户可运行 `python scripts/export_p2_colab_bundle.py --psd job/p1/avatar.psd --manifest job/p1/layers_manifest_avatar.json --out-dir job/p2_remote` 一键导出自包含闭包与 Notebook，在 Colab 或任意云 GPU 跑完约 5 分钟采样后，将 `rig_bundle.json` + `tha4_anchors.npz` 带回本机纯 CPU 完成编译与打包。
 
-### 推荐主力宿主环境：[Cohub](https://cohub.live)
+### 推荐主力宿主环境：[Cohub](https://cohub.live/referrals/EoudvMvjZZXj)
 
-展示页中的全部 8 个 4K 实测角色均在 [**Cohub**](https://cohub.live) 中生产与盲审完成：
+展示页中的全部 8 个 4K 实测角色均在 [**Cohub**](https://cohub.live/referrals/EoudvMvjZZXj) 中生产与盲审完成：
 - **原生 `--backend cohub` 直通 `nano-banana-3`**：安装 `@neta-art/cohub-cli` 登录即调，满足 P1 拆层严苛的 `4K CANVAS LOCK`（像素级原位擦除补全不漂移）与双参考图对比编辑，配合指纹缓存实测 7 个标准 4K 角色累计生图账单合计仅 `$17.47`（最低单角色 `$0.25`）；
 - **Cohub Local + 跨会话隔离盲审**：一行挂载本机 GPU 跑 THA4 与 Cubism Core，同时在云端 Space 一条 `cohub spaces prompt --read-only` 即可拉起高阶视觉模型完成全新上下文 `400%` 切片盲审。
 
