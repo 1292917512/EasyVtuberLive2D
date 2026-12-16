@@ -448,12 +448,160 @@ def run():
     _, c_dedup, _, _ = read_moc3(mb_dedup.build())
     assert c_dedup['warp_kfs'] == 4 and c_dedup['kf_positions'] == 16
 
+    # Declarative ownership slots, unmarked occlusion probe, collarless NeckZ & skirt_flow=False contracts
+    import tempfile
+    from pathlib import Path
+    import review_plan
+    import p1_occlusion_probe
+    from p1_parse_color_id import compute_scene_plan, save_rgba
+    from p1_pipeline import NB3Job, _apply_plan_prompt_overrides, BF_RGBA
+    from psd_packager import write_package
+    from p3_compiler import derive_character_pivots, wrap_kinematics_and_2link_physics
+    from facial_geometry import sha
+
+    with tempfile.TemporaryDirectory() as td:
+        tp = Path(td)
+        W_t, H_t = 240, 360
+        art_t = np.zeros((H_t, W_t, 4), np.uint8)
+        art_t[20:340, 40:200] = (230, 210, 200, 255)
+        m_t = {k: np.zeros((H_t, W_t), bool) for k in COLOR_ID_PALETTE}
+        m_t['face'][40:120, 80:160] = True
+        m_t['eye'][70:85, 92:112] = True
+        m_t['eye'][70:85, 128:148] = True
+        m_t['eye_R'] = m_t['eye'] & (np.arange(W_t)[None, :] < 120)
+        m_t['eye_L'] = m_t['eye'] & (np.arange(W_t)[None, :] >= 120)
+        m_t['brow_R'] = np.zeros((H_t, W_t), bool)
+        m_t['brow_L'] = np.zeros((H_t, W_t), bool)
+        m_t['mouth'][100:106, 112:128] = True
+        m_t['neck'][120:150, 105:135] = True
+        m_t['shirt'][180:260, 75:165] = True
+        m_t['skirt'][255:310, 75:165] = True
+        m_t['leg'][300:340, 85:155] = True
+        m_t['back_hair'][25:280, 55:185] = True
+
+        norm_p = tp / 'orig.png'
+        masks_p = tp / 'color_id_masks.npz'
+        ov_p = tp / 'color_id_preview.png'
+        cand_p = tp / 'cand0.png'
+        save_rgba(str(norm_p), art_t)
+        save_rgba(str(cand_p), art_t)
+        np.savez_compressed(masks_p, **{k: v.astype(np.uint8) for k, v in m_t.items()})
+        pl_t = compute_scene_plan(art_t, m_t, {'pad_xyxy': [0, 0, 0, 0], 'scale': 1.0}, tier='fullbody')
+        pl_t['input_sha256'] = sha(norm_p)
+        pl_t['orig_sha256'] = sha(norm_p)
+        pl_t['paths'] = {'orig_normalized': str(norm_p), 'masks_npz': str(masks_p), 'overlay_preview': str(ov_p)}
+        (tp / 'scene_plan.json').write_text(json.dumps(pl_t), 'utf8')
+
+        base_cfg = {'input_sha256': pl_t['input_sha256'], 'canvas_wh': [W_t, H_t], 'reviewed': True}
+        for legacy_key in ('separate_collar_skin', 'arms_behind_shirt'):
+            try:
+                review_plan.apply(tp, {**base_cfg, legacy_key: True})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f'accepted removed switch {legacy_key}')
+        try:
+            review_plan.apply(tp, {**base_cfg, 'place_below': {'arm_R': 'shirt', 'shirt': 'arm_R'}})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('accepted cyclic place_below')
+        try:
+            review_plan.apply(tp, {**base_cfg, 'skip_jobs': ['w1_face_base']})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('accepted non-skippable core job')
+        try:
+            review_plan.apply(tp, {**base_cfg, 'skip_jobs': ['w1_front_hair', 'w1_side_hair_R']})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('accepted w1_front_hair skip while w1_side_hair_L remained enabled')
+
+        reviewed_pl = review_plan.apply(tp, {
+            **base_cfg,
+            'skip_jobs': ['w1_collar', 'w1_side_hair_R', 'w1_side_hair_L', 'w1_front_hair'],
+            'part_prompts': {'w1_skirt': 'FITTED TROUSERS ONLY. Reconstruct clean waist top under shirt hem.'},
+            'part_notes': {'w1_shirt': 'Keep open collarless clavicle skin attached to torso.'},
+            'place_below': {'arm_R': 'shirt'},
+            'layer_labels': {'skirt': '长裤_Trousers'},
+            'selected_candidates': {'w1_shirt': 'cand0.png'},
+            'collar_y': 142.5,
+            'eyeliner_hook_split': False,
+            'back_hair_crop': 'head',
+        }, base_dir=tp)
+        assert reviewed_pl['skip_jobs'] == ['w1_collar', 'w1_side_hair_R', 'w1_side_hair_L', 'w1_front_hair']
+        assert reviewed_pl['place_below'] == {'arm_R': 'shirt'}
+        assert reviewed_pl['layer_labels'] == {'skirt': '长裤_Trousers'}
+        assert reviewed_pl['collar_y'] == 142.5 and reviewed_pl['eyeliner_hook_split'] is False and reviewed_pl['back_hair_crop'] == 'head'
+
+        j_sk = NB3Job(tag='w1_skirt', prompt='ORIG_SKIRT', images=[str(norm_p)], aspect='2:3', image_size='2K', contract='raw')
+        j_sh = NB3Job(tag='w1_shirt', prompt=f'LOCK BODY {BF_RGBA}', images=[str(norm_p)], aspect='1:1', image_size='2K', contract='raw')
+        _apply_plan_prompt_overrides([j_sk, j_sh], {})
+        assert j_sk.prompt == 'ORIG_SKIRT'
+        _apply_plan_prompt_overrides([j_sk, j_sh], reviewed_pl)
+        assert 'FITTED TROUSERS ONLY.' in j_sk.prompt and j_sk.prompt.endswith(BF_RGBA)
+        assert 'Keep open collarless clavicle skin' in j_sh.prompt and j_sh.prompt.endswith(BF_RGBA)
+
+        # Unmarked occlusion probe + collarless NeckZ + skirt_flow=False P3 kinematics
+        def _mk_layer(y0, y1, x0, x1, color):
+            im = np.zeros((H_t, W_t, 4), np.uint8)
+            im[y0:y1, x0:x1] = (*color, 255)
+            return im
+
+        probe_layers = [
+            PSDLayer('后发_BackHair', _mk_layer(25, 280, 55, 185, (60, 50, 80))),
+            PSDLayer('马尾_Ponytail', _mk_layer(40, 295, 175, 215, (70, 55, 90))),
+            PSDLayer('右腿_LegR', _mk_layer(290, 345, 85, 112, (235, 210, 195))),
+            PSDLayer('左腿_LegL', _mk_layer(290, 345, 128, 155, (235, 210, 195))),
+            PSDLayer('长裤_Trousers', _mk_layer(245, 310, 78, 162, (45, 55, 85))),
+            PSDLayer('右臂_ArmR', _mk_layer(160, 265, 52, 82, (235, 210, 195))),
+            PSDLayer('衬衫躯干_Shirt', _mk_layer(180, 255, 78, 162, (240, 240, 248))),
+            PSDLayer('左臂_ArmL', _mk_layer(160, 265, 158, 188, (235, 210, 195))),
+            PSDLayer('脖子_Neck', _mk_layer(118, 185, 105, 135, (235, 210, 195))),
+            PSDLayer('脸_Face', _mk_layer(40, 124, 80, 160, (242, 218, 205))),
+        ]
+        probe_metas = [
+            {'role': 'back_hair', 'group': 'back_hair', 'clip_to': None},
+            {'role': 'ponytail', 'group': 'tail', 'clip_to': None},
+            {'role': 'leg_R', 'group': 'leg_R', 'clip_to': None},
+            {'role': 'leg_L', 'group': 'leg_L', 'clip_to': None},
+            {'role': 'skirt', 'group': 'skirt', 'clip_to': None},
+            {'role': 'arm_R', 'group': 'arm_R', 'clip_to': None},
+            {'role': 'shirt', 'group': 'shirt', 'clip_to': None},
+            {'role': 'arm_L', 'group': 'arm_L', 'clip_to': None},
+            {'role': 'neck', 'group': 'neck', 'clip_to': None},
+            {'role': 'face_base', 'group': 'face', 'clip_to': None},
+        ]
+        pkg_t = write_package(str(tp / 'pkg'), 'probe_t', probe_layers, probe_metas, tier='fullbody', collar_y=reviewed_pl['collar_y'])
+        assert json.loads(Path(pkg_t['manifest']).read_text('utf8'))['collar_y'] == 142.5
+        occ_rep = p1_occlusion_probe.inspect(Path(pkg_t['psd']), Path(pkg_t['manifest']), norm_p, tp / 'occ')
+        assert 'exact_p0_rgb_under_body_px' not in occ_rep and len(occ_rep['plates']) == 7
+        assert all((tp / 'occ' / fn).is_file() for fn in occ_rep['plates'].values())
+
+        raw_p3 = []
+        for L, m in zip(probe_layers, probe_metas):
+            ys, xs = np.nonzero(L.rgba[..., 3] > 0)
+            x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+            raw_p3.append({'name': L.name, 'role': m['role'], 'group': m['group'], 'x0': x0, 'y0': y0, 'rgba': L.rgba[y0:y1, x0:x1]})
+        piv_t = derive_character_pivots(raw_p3, (W_t, H_t), tier='fullbody')
+        orig_collar_y = piv_t['collar_y']
+        fp_t = inspect_flow_features(raw_p3, piv_t, (W_t, H_t), overrides={'skirt_flow': False})
+        assert fp_t['skirt_flow']['enabled'] is False
+        D_t = {'face': {'parent': None, 'rest': rect_grid((70, 30, 170, 130), 2, 2), 'kfs': [rect_grid((70, 30, 170, 130), 2, 2)], 'box': (70.0, 30.0, 170.0, 130.0), 'kind': 'head', 'bindings': []}}
+        ld_t = {L['name']: ('face' if L['group'] == 'face' else L['group']) for L in raw_p3}
+        act_t = wrap_kinematics_and_2link_physics(D_t, raw_p3, ld_t, piv_t, tier='fullbody', flow_plan=fp_t)
+        assert 'Phys_Skirt' not in D_t and 'skirt' not in act_t and D_t['skirt']['parent'] == 'BodyRoot'
+        assert np.isclose(piv_t['collar_y'], orig_collar_y) and piv_t['collar_y'] != 180.0
+
     return dict(
         v93=surfaces(),
         postfit_staircase=test_staircase_postfit(),
         v94_facial_flip_gates='PASS',
         v94_flow_and_eye_contracts='PASS',
         v94_r9_mouth_and_vowel_contracts='PASS',
+        v94_declarative_ownership_and_skirt_flow='PASS',
         waist23_regressions='PASS',
         inner_ratio=1.0,
         independent_axes=len(roots),

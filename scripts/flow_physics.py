@@ -93,8 +93,9 @@ def inspect_flow_features(
     W, H = canvas_wh
     cfg = dict(overrides or {})
     if cfg.get("enabled") is False:
-        return {"enabled": False, "rear_flow": {"enabled": False}, "iris_jelly": {"enabled": False},
-                "lid_flick": {"enabled": False}, "ahoge": {"enabled": False}, "bodice_cloth": {"enabled": False}}
+        return {"enabled": False, "rear_flow": {"enabled": False}, "skirt_flow": {"enabled": False},
+                "iris_jelly": {"enabled": False}, "lid_flick": {"enabled": False},
+                "ahoge": {"enabled": False}, "bodice_cloth": {"enabled": False}}
 
     by_role = {L["role"]: L for L in raw_layers}
     bbs = {r: _canvas_bbox(L, thr=24) for r, L in by_role.items()}
@@ -243,11 +244,22 @@ def inspect_flow_features(
     elif has_shirt_cast:
         cloth_info = {"enabled": False, "reason": "shirt_cast_requires_rigid_hem"}
 
+    want_skirt = cfg.get("skirt_flow", True)
+    if "skirt" in by_role:
+        skirt_info = {
+            "enabled": bool(want_skirt),
+            "bbox": list(bbs["skirt"]) if bbs.get("skirt") else None,
+            "reason": "enabled" if want_skirt else "disabled_by_profile_fitted_lower_garment",
+        }
+    else:
+        skirt_info = {"enabled": False, "reason": "no_skirt_layer"}
+
     return {
         "enabled": True,
         "face_h": round(fh, 2),
         "face_cx": round(cx, 2),
         "rear_flow": rear_info,
+        "skirt_flow": skirt_info,
         "iris_jelly": iris_info,
         "lid_flick": flick_info,
         "ahoge": ahoge_info,

@@ -127,7 +127,7 @@ def audit(md,composite,out):
         # Ornament-off backing continuity check (detects pinholes/cutouts hidden behind all movable ornaments/widgets)
         orn_keys=[k for k in ('pendant','ornament','ribbon') if k in ni]
         if orn_keys:
-            under_roles=[n for n in ('face_base','neck','collar','shirt','body','collar_fill','skirt','coat_flap_R','coat_flap_L') if n in ni]
+            under_roles=[n for n in ('face_base','neck','collar','shirt','body','collar_fill','skirt','coat_flap_R','coat_flap_L','arm_R','arm_L') if n in ni]
             enclosed_under_orn=0
             for orn_key in orn_keys:
                 orn_sp=area([orn_key],.08)

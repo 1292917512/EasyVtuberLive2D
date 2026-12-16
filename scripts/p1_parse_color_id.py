@@ -356,7 +356,19 @@ def run_semantic_parse(
     plan["target_short_edge"] = target_short_edge
     plan['orig_sha256']=hashlib.sha256(Path(norm_path).read_bytes()).hexdigest()
     plan["paths"] = {"orig_normalized": norm_path, "masks_npz": npz_path, "overlay_preview": ov_path}
-    review={'input_sha256':plan['input_sha256'],'canvas_wh':[W,H],'reviewed':False,'replace':{},'transbrow':plan['transbrow_recommended']}
+    review={
+        'input_sha256':plan['input_sha256'],
+        'canvas_wh':[W,H],
+        'reviewed':False,
+        'replace':{},
+        'transbrow':plan['transbrow_recommended'],
+        'skip_jobs':[],
+        'part_prompts':{},
+        'part_notes':{},
+        'place_below':{},
+        'layer_labels':{},
+        'selected_candidates':{},
+    }
     Path(work_dir,'ownership.template.json').write_text(json.dumps(review,indent=2),'utf8')
     with open(plan_path, "w", encoding="utf-8") as f:
         json.dump(plan, f, ensure_ascii=False, indent=2)

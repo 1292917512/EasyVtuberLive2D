@@ -66,6 +66,7 @@ JointResidual（46×34 五轴 3⁵ 复合逆场残差：单轴严格恒等，联
   3. **闭眼门控睫毛与 `C+` 外眦微颤（`lid_flick` / `flick_gain`）**：任何调整都必须保留 `ParamEyeOpen ≤ 0.25` 归零门控（`closed_lid_flick_leak_px == 0`），严禁污染闭眼/笑眼/Wink 弧线。
   4. **顶区呆毛弹跳与微笑联动（`ahoge` / `ahoge_smile_link` / `ahoge_gain`）**：仅作用于高出发冠主弧及 `back_hair` 顶缘之上的突出呆毛，根部在发冠处严格衰减到 0；圆滑头顶角色保持关闭。
   5. **锚点安全衣身二维弹性（`bodice_cloth` / `cloth_gain`）**：仅作用于领口/蝴蝶结/挂件顶扣以下、腰线以上的衬衫自由胸腹区；短胸像、硬质铠甲或带 `ShirtCast_` 刚性下摆投影的角色保持关闭。
+  6. **下装摆锤开关（`skirt_flow`）**：默认 `true`（为 `skirt` 角色编译 `Phys_Skirt` 二段摆锤与 `ParamSkirtSwing1/2` 物理链）；当原画腰下为长裤、西裤或贴身短裤时设 `false`，使下装直接挂载于 `BodyRoot` 跟随骨盆平顺倾斜转身，避免裤腿出现百褶裙式的左右飘摆。
 - **二段摆锤极性与双求解器多频标定（`cubism_physics_sim.py`）**：
   - 同向叠加网格（刘海、侧发、马尾、翻领、裙摆、袖口）的第 2 节输出必须设 **`Reflect: true`**（否则第 2 节相对角度反向，参数峰值虽大但网格位移互相抵消！仅 `Neck Ribbon` 左右差动尾端保留 `Reflect: false`）。
   - 同时使用 1:1 复刻 `CubismWebFramework` 的 `simulate_physics_web_exact`（含 `[0, 1]` 中点归一化、静息预热与重力旋转空气阻尼）与本地求解器，在 `0.5~1.6Hz` 多频扫频及 `gaze / blink / nod` 专属波形下标定（目标峰值 `~0.86`，各频段 `<5%` 饱和且急停 2 秒残余 `<5%`），并通过 `motion_probe.py` 验收**官方 Core 真实网格末端净位移**与**后发相邻排速度峰值跳变帧数**。

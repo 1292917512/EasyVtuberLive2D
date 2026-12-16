@@ -476,6 +476,7 @@ def write_package(
     head_tilt_deg: float = 0.0,
     tier: str = "head",
     extra_meta: Optional[Dict] = None,
+    collar_y: Optional[float] = None,
 ) -> Dict[str, str]:
     """Write `<tag>.psd`, `layers_manifest_<tag>.json`, and `<tag>_closed_mouth_composite.png`."""
     from PIL import Image
@@ -515,6 +516,8 @@ def write_package(
     }
     if extra_meta:
         manifest["meta"] = extra_meta
+    if collar_y is not None:
+        manifest["collar_y"] = round(float(collar_y), 2)
 
     errs = validate_manifest(manifest, layers=layers)
     if errs:

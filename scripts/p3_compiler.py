@@ -153,6 +153,7 @@ def wrap_kinematics_and_2link_physics(
     layer_def: Dict[str, str],
     pivots: Dict,
     tier: str,
+    flow_plan: Optional[Dict] = None,
 ) -> List[str]:
     """Wrap P2 head/expression deformers in normalized [-1, 1] 2-link physics & VTS tracking deformers."""
     active_phys: List[str] = []
@@ -315,7 +316,8 @@ def wrap_kinematics_and_2link_physics(
                 D[g]["parent"] = "Phys_CoatFlap"
         active_phys.append("coat_flap")
 
-    if "skirt" in D:
+    skirt_flow_on = True if not flow_plan else bool(flow_plan.get("skirt_flow", {}).get("enabled", True))
+    if "skirt" in D and skirt_flow_on:
         box_sk = _enclosing_box([D["skirt"]], pad=32.0)
         rest_sk = rect_grid(box_sk, 4, 3)
         u = np.clip((rest_sk[..., 1] - box_sk[1]) / max(1.0, box_sk[3] - box_sk[1]), 0.0, 1.0)
@@ -398,10 +400,10 @@ def wrap_kinematics_and_2link_physics(
         "bindings": [("ParamBodyAngleY", by_keys), ("ParamBreath", br_keys)],
     }
 
-    # 9. BodyRoot wrapper (`ParamBodyAngleX` x `ParamBodyAngleZ`, legs bottom-anchored in fullbody mode)
-    for g_leg in ("leg_R", "leg_L"):
-        if g_leg in D and D[g_leg]["parent"] is None:
-            D[g_leg]["parent"] = "BodyRoot"
+    # 9. BodyRoot wrapper (`ParamBodyAngleX` x `ParamBodyAngleZ`, legs & non-swing trousers/shorts anchored under pelvis)
+    for g_lower in ("skirt", "leg_R", "leg_L"):
+        if g_lower in D and D[g_lower]["parent"] is None:
+            D[g_lower]["parent"] = "BodyRoot"
     br_kids = [d for d in D.values() if d["parent"] == "BodyRoot"]
     box_br = _enclosing_box(br_kids, pad=96.0)
     rest_br = rect_grid(box_br, 2, 1) if tier == "fullbody" else rect_grid(box_br, 1, 1)
@@ -722,8 +724,9 @@ def compile_one_variant(
         mesh_padding_for_deformer,
     )
     pivots = derive_character_pivots(raw_layers, (W, H), tier=tier)
-    if 'collar_y' in manifest:
-        pivots['measured_collar_y'] = manifest['collar_y']
+    eff_collar_y = cal_settings.get("collar_y", manifest.get("collar_y"))
+    if eff_collar_y is not None:
+        pivots["measured_collar_y"] = float(eff_collar_y)
     raw_flow_cfg = cal_settings.get("flow_physics", manifest.get("flow_physics", True))
     flow_overrides = {"enabled": False} if raw_flow_cfg is False else (raw_flow_cfg if isinstance(raw_flow_cfg, dict) else None)
     flow_plan = inspect_flow_features(raw_layers, pivots, (W, H), overrides=flow_overrides)
@@ -755,7 +758,7 @@ def compile_one_variant(
         if np.isfinite(need[0]):
             D[n] = extend_deformer(D[n], need)
 
-    active_phys = wrap_kinematics_and_2link_physics(D, raw_layers, layer_def, pivots, tier=tier)
+    active_phys = wrap_kinematics_and_2link_physics(D, raw_layers, layer_def, pivots, tier=tier, flow_plan=flow_plan)
     has_spatial = bool(rig["head"].get("spatial"))
     if has_spatial:
         from spatial_teacher import bind as bind_spatial

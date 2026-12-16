@@ -49,7 +49,7 @@
 2. **P1 & P1.5｜未切割母版外科拆层与 `M0` 停点机制**
    - **拒绝喂挖碎残片**：Wave 0 `Color-ID` 仅定位部件锚框与头部倾角 $\gamma$；
    - **Wave 1a `M0` 前发总成停点**：先审过擦净叠眉、保留柔和发梢的前发总成 `M0`，再拆出完整发冠 `FrontBangs` 与 `35–50px` 纯发色根舌 `SideHairR/L`；
-   - **遮挡结构原位重绘**：正面漫射去影裸脸（无残耳）、双参考图原位零错位眉毛、`16:9` 微距 `C+` 三分眼线，以及 `Pendant / Ribbon OVER Collar OVER Neck OVER Shirt` **领口实心三明治搭接**；
+   - **遮挡结构原位重绘**：正面漫射去影裸脸（无残耳）、双参考图原位眉毛、按外眦结构自适应的 `16:9` 微距眼线拆分，以及 `Pendant / Ribbon [OVER Collar] OVER Neck OVER Shirt` **领口与躯干连续底材搭接**（通过 `ownership.json` 声明槽位原生兼容有领制服、无领男装、露耳短发及裤装造型）；
    - **局部外科返修**：单层瑕疵直接通过 `--only <job_tag>` 定向重抽，其余图层严格锁定 SHA-256 指纹缓存，绝不连带重扣费。
 3. **P2 & P3｜THA4 非刚性九轴蒸馏与表现力物理编译**
    - **双 Pass `9×9` + 复合姿态逆场蒸馏**：利用 FISTA 去台阶优化与空间父网格，将 THA4 `mode_07` 的 2.5D 转头透视与眼口形变编译为 `11×11` 零翻面 Cubism 顶点网格；
@@ -144,6 +144,7 @@ EasyVtuberLive2D/
     ├── p15_edges.py         # P1.5 预乘边界精修
     ├── psd_packager.py      # 纯 Python 8-bit 二进制 PSD 读写与 Manifest 校验器
     ├── p1_qc_gate.py        # P1 分离态位移压力 (G1-G8) 与双底 400% 切片生成
+    ├── p1_occlusion_probe.py# P1 无标注青绿底遮挡分离与反向错位揭底显影探针
     ├── workflow.py          # P2/P3 校准配置生成、非刚性蒸馏、物理编译与审查总控
     ├── p3_compiler.py       # 原生 Live2D Cubism .moc3 / model3 / physics3 / VTS 编译
     ├── vts_sim_audit.py     # 60Hz OneEuro VTS 面捕闭环仿真与 16 组极限角 Wink 审计

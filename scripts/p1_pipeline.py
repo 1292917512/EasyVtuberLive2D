@@ -229,6 +229,39 @@ def _measure_brow_quality(brow_rgba: np.ndarray, skin_rgb: Sequence[float]) -> D
     return {"fwhm_px": round(fwhm, 3), "p90_contrast": round(p90, 3), "valid": bool(fwhm >= 1.0 and p90 >= 12.0)}
 
 
+HAIR_JOB_TAGS = {
+    "w1_hair_m0", "w1_ponytail", "w1_back_hair",
+    "w1_front_hair", "w1_side_hair_R", "w1_side_hair_L",
+}
+
+
+def _apply_plan_prompt_overrides(jobs: List[NB3Job], plan: Dict) -> None:
+    """Apply declarative Agent prompt replacements (`part_prompts`) and local notes (`part_notes`)."""
+    part_prompts = plan.get("part_prompts") or {}
+    part_notes = plan.get("part_notes") or {}
+    if not part_prompts and not part_notes:
+        return
+    for job in jobs:
+        if job.tag in part_prompts:
+            custom = str(part_prompts[job.tag]).strip()
+            if custom.startswith(("CANVAS LOCK", "Output ONE lossless RGBA", "[CANVAS LOCK")):
+                job.prompt = custom
+            elif job.tag in HAIR_JOB_TAGS:
+                job.prompt = f"{HAIR_LOCK} {custom}"
+            elif job.tag.startswith("w2_"):
+                job.prompt = "\n".join([FEAT_LOCK, custom, FEAT_RGBA])
+            else:
+                job.prompt = f"{BF_LOCK.format(aspect=job.aspect)} {custom} {BF_RGBA}"
+        if job.tag in part_notes:
+            note = str(part_notes[job.tag]).strip()
+            if job.prompt.endswith(BF_RGBA):
+                job.prompt = job.prompt[:-len(BF_RGBA)].rstrip() + f" Additional artwork-specific constraint: {note} {BF_RGBA}"
+            elif job.prompt.endswith(FEAT_RGBA):
+                job.prompt = job.prompt[:-len(FEAT_RGBA)].rstrip("\n") + f"\n补充原画约束：{note}\n{FEAT_RGBA}"
+            else:
+                job.prompt = job.prompt.rstrip() + f" Additional artwork-specific constraint: {note}"
+
+
 def _route_candidates_or_raise(
     cand_paths: Sequence[str],
     box: Sequence[int],
@@ -243,6 +276,7 @@ def _route_candidates_or_raise(
     for p in cand_paths:
         placed = macro_place(load_rgba(p), box, canvas_wh)
         line, info = route_line_contract(placed, face_base, anchor_mask, role=role, contract="auto", box=box)
+        info = dict(info, selected_path=p)
         last_info = info
         if line is not None:
             if side_mask is not None:
@@ -335,16 +369,74 @@ def run_p1_pipeline(
     mboxes = plan["macro_boxes_16x9"]
 
     runner = NB3Runner(cache_dir=nb3_dir, backend=backend, model=model)
+    skip_set = set(plan.get("skip_jobs") or [])
+    if plan.get("eyeliner_hook_split") is not None:
+        eyeliner_hook_split = bool(eyeliner_hook_split) and bool(plan["eyeliner_hook_split"])
+    selected_overrides: Dict[str, str] = dict(plan.get("selected_candidates") or {})
+    place_below: Dict[str, str] = dict(plan.get("place_below") or {})
+    layer_labels: Dict[str, str] = dict(plan.get("layer_labels") or {})
     diagnostics = {
         "stage": "v9.3_unmodified_master_two_step_hair_and_native_features",
         "review_required": True,
         "references": {},
         "brows": {},
+        "candidates": {},
     }
 
+    def _pick_job(
+        job_tag: str,
+        cands: Sequence[str],
+        box: Sequence[int],
+        ref_mask: np.ndarray,
+        role: str,
+        max_cc: int = 1,
+        pal: Optional[Dict] = None,
+        forbid_mask: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        if job_tag in selected_overrides:
+            ov = os.path.abspath(selected_overrides[job_tag])
+            if not os.path.isfile(ov):
+                raise FileNotFoundError(f"selected_candidates[{job_tag!r}] not found: {ov}")
+            pool = [ov]
+        else:
+            pool = list(cands)
+        rgba, best_p = _pick_best_candidate_with_path(
+            pool, box, (W, H), orig, ref_mask, role, max_cc=max_cc, palette=pal, forbid_mask=forbid_mask
+        )
+        diagnostics["candidates"][job_tag] = {
+            "all": list(cands),
+            "selected": best_p,
+            "explicit_override": (job_tag in selected_overrides),
+        }
+        return rgba
+
+    def _route_job(
+        job_tag: str,
+        cands: Sequence[str],
+        box: Sequence[int],
+        fbase: np.ndarray,
+        anchor_mask: np.ndarray,
+        role: str,
+        side_mask: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, Dict]:
+        if job_tag in selected_overrides:
+            ov = os.path.abspath(selected_overrides[job_tag])
+            if not os.path.isfile(ov):
+                raise FileNotFoundError(f"selected_candidates[{job_tag!r}] not found: {ov}")
+            pool = [ov]
+        else:
+            pool = list(cands)
+        line, info = _route_candidates_or_raise(pool, box, (W, H), fbase, anchor_mask, role, side_mask=side_mask)
+        diagnostics["candidates"][job_tag] = {
+            "all": list(cands),
+            "selected": info.get("selected_path"),
+            "explicit_override": (job_tag in selected_overrides),
+        }
+        return line, info
+
     only_set = set(only_roles) if only_roles else None
-    if only_set and "w1_face_base" in only_set:
-        raise ValueError("FaceBase changes the macro inputs; re-estimate downstream costs before a normal cached run.")
+    if only_set and "w1_face_base" in only_set and stop_after != "wave1a":
+        raise ValueError("FaceBase changes the macro inputs; use --stop-after wave1a first or run a normal cached pass.")
 
     # ------------------------------------------------------------------
     # Wave 1a: Unmodified-Master Structural Layers + First-Hop Hair M0
@@ -428,29 +520,30 @@ def run_p1_pipeline(
         f"(well behind the jaw), and extend the broad lower overlap down to approximately {bot_lap_pct}% from the top edge "
         "(comfortably past the collar V-tip)."
     )
-    w1a_jobs.append(NB3Job(
-        tag="w1_neck",
-        prompt=(
-            f"{BF_LOCK.format(aspect='16:9')} "
-            "NECK ONLY. Reconstruct one continuous column of skin with the exposed clavicle plane. "
-            "Match both original lateral neck contour lines and continue them smoothly upward behind the jaw to a rounded hidden cap "
-            "(NO dark jaw outline stroke at the top). "
-            f"{reserve_en} "
-            "Continue the lower skin UNDER the front collar into a broad rounded, solid overlap. Do not trace a pointed V, "
-            "leave scalloped edges or outline the hidden ends. Retain the two vertical side strokes and subtle original clavicle modeling. "
-            "Relight the entire column with even soft frontal fill: no hard chin cast shadow, dark triangular stamp, nested shadow band, "
-            "V-shaped dark line, transverse line or abrupt color step. "
-            f"Remove head, chin, ears, hair, torso fabric, jewelry, ribbons, collar, headphones, scarves and background completely. No shoulders beyond the overlap. {BF_RGBA}"
-        ),
-        images=[p_neck_in],
-        aspect="16:9",
-        image_size=img_sz,
-        num_candidates=_cands_for(quality, is_heavy=True),
-        contract="raw",
-    ))
+    if "w1_neck" not in skip_set:
+        w1a_jobs.append(NB3Job(
+            tag="w1_neck",
+            prompt=(
+                f"{BF_LOCK.format(aspect='16:9')} "
+                "NECK ONLY. Reconstruct one continuous column of skin with the exposed clavicle plane. "
+                "Match both original lateral neck contour lines and continue them smoothly upward behind the jaw to a rounded hidden cap "
+                "(NO dark jaw outline stroke at the top). "
+                f"{reserve_en} "
+                "Continue the lower skin UNDER the front collar into a broad rounded, solid overlap. Do not trace a pointed V, "
+                "leave scalloped edges or outline the hidden ends. Retain the two vertical side strokes and subtle original clavicle modeling. "
+                "Relight the entire column with even soft frontal fill: no hard chin cast shadow, dark triangular stamp, nested shadow band, "
+                "V-shaped dark line, transverse line or abrupt color step. "
+                f"Remove head, chin, ears, hair, torso fabric, jewelry, ribbons, collar, headphones, scarves and background completely. No shoulders beyond the overlap. {BF_RGBA}"
+            ),
+            images=[p_neck_in],
+            aspect="16:9",
+            image_size=img_sz,
+            num_candidates=_cands_for(quality, is_heavy=True),
+            contract="raw",
+        ))
 
-    # 1d. Ears (if detected)
-    has_ears = bool(M["ear"].any())
+    # 1d. Ears (if detected and not skipped)
+    has_ears = bool(M["ear"].any()) and ("w1_ears" not in skip_set)
     if has_ears:
         p_ear_in, box_ear, asp_ear = _prepare_part_crop(orig, bbox_of(M["ear"]) or head_bb, work_dir, "w1_ears", target_long_edge=part_long_edge)
         w1_boxes["ear"] = box_ear
@@ -469,8 +562,8 @@ def run_p1_pipeline(
             contract="raw",
         ))
 
-    # 1e. Ponytail / Twin-Tails (if detected)
-    has_ponytail = bool(M["ponytail"].any())
+    # 1e. Ponytail / Twin-Tails (if detected and not skipped)
+    has_ponytail = bool(M["ponytail"].any()) and ("w1_ponytail" not in skip_set)
     if has_ponytail:
         p_pt_in, box_pt, asp_pt = _prepare_part_crop(orig, bbox_of(M["ponytail"]) or full_bb, work_dir, "w1_ponytail", target_long_edge=part_long_edge)
         w1_boxes["ponytail"] = box_pt
@@ -492,13 +585,15 @@ def run_p1_pipeline(
     # 1f. Inner-Concave Rear Hair (fixed front camera, adaptive nape shadow hue; cross-shoulder uses full length)
     bh_raw_bb = bbox_of(M["back_hair"]) or head_bb
     is_long_back_hair = (tier == "fullbody") or (bh_raw_bb[3] > face_bb[3] + int(0.35 * face_h))
-    bh_target_bb = full_bb if is_long_back_hair else [
+    bh_crop_mode = plan.get("back_hair_crop", "auto")
+    use_full_bh_crop = True if bh_crop_mode == "full" else (False if bh_crop_mode == "head" else is_long_back_hair)
+    bh_target_bb = full_bb if use_full_bh_crop else [
         max(0, head_bb[0] - 16),
         max(0, head_bb[1] + 4),
         min(W, head_bb[2] + 16),
         min(H, max(head_bb[3], bh_raw_bb[3] + 20)),
     ]
-    bh_aspect = "2:3" if (is_long_back_hair and H > int(1.2 * W)) else None
+    bh_aspect = "2:3" if (use_full_bh_crop and H > int(1.2 * W)) else None
     p_bh_in, box_bh, asp_bh = _prepare_part_crop(
         orig, bh_target_bb, work_dir, "w1_back_hair", aspect=bh_aspect, target_long_edge=part_long_edge
     )
@@ -522,10 +617,10 @@ def run_p1_pipeline(
         contract="raw",
     ))
 
-    # 1g. 4-Piece Neckline Sandwich (`Body/Shirt` + `FrontCollar` + movable `Ribbon` + separate `Pendant`) & Waist-Up/Full-Body Limbs
-    has_ribbon = bool(M["ribbon"].any())
+    # 1g. Neckline & Torso Sandwich (`Body/Shirt` + optional `FrontCollar` + movable `Ribbon` + separate `Pendant`) & Full-Body Limbs
+    has_ribbon = bool(M["ribbon"].any()) and ("w1_ribbon" not in skip_set)
     pendant_m = M.get("pendant", np.zeros((H, W), bool))
-    has_pendant = bool(pendant_m.any())
+    has_pendant = bool(pendant_m.any()) and ("w1_pendant" not in skip_set)
     if tier == "head":
         garment_bb = bbox_of(M["shirt"] | M["ribbon"] | pendant_m) or box_jnc
         p_body_in, box_body, asp_body = _prepare_part_crop(orig, garment_bb, work_dir, "w1_body", target_long_edge=part_long_edge)
@@ -549,23 +644,24 @@ def run_p1_pipeline(
             num_candidates=_cands_for(quality, is_heavy=False),
             contract="raw",
         ))
-        w1_boxes["collar"] = box_body
-        w1a_jobs.append(NB3Job(
-            tag="w1_collar",
-            prompt=(
-                f"{BF_LOCK.format(aspect=asp_body)} "
-                "FRONT COLLAR ONLY. Keep precisely the front-facing collar folds/lapels that lie OVER the neck and clavicles. "
-                "Own the entire sharp original skin-facing neckline ink stroke once. Keep original fold tips, seam positions, border weight, piping and cloth shading. "
-                "Reconstruct continuous collar cloth underneath where any chest bow/pendant or side hair locks crossed it. "
-                "Include enough actual cloth on the torso-facing side of the stroke to hide the neck overlap down past the V junction. "
-                f"Preserve the open central skin window between the collar leaves as real transparency. No back collar ring, shirt torso, skin, hair or movable ornament. {BF_RGBA}"
-            ),
-            images=[p_body_in],
-            aspect=asp_body,
-            image_size=img_sz,
-            num_candidates=_cands_for(quality, is_heavy=False),
-            contract="raw",
-        ))
+        if "w1_collar" not in skip_set:
+            w1_boxes["collar"] = box_body
+            w1a_jobs.append(NB3Job(
+                tag="w1_collar",
+                prompt=(
+                    f"{BF_LOCK.format(aspect=asp_body)} "
+                    "FRONT COLLAR ONLY. Keep precisely the front-facing collar folds/lapels that lie OVER the neck and clavicles. "
+                    "Own the entire sharp original skin-facing neckline ink stroke once. Keep original fold tips, seam positions, border weight, piping and cloth shading. "
+                    "Reconstruct continuous collar cloth underneath where any chest bow/pendant or side hair locks crossed it. "
+                    "Include enough actual cloth on the torso-facing side of the stroke to hide the neck overlap down past the V junction. "
+                    f"Preserve the open central skin window between the collar leaves as real transparency. No back collar ring, shirt torso, skin, hair or movable ornament. {BF_RGBA}"
+                ),
+                images=[p_body_in],
+                aspect=asp_body,
+                image_size=img_sz,
+                num_candidates=_cands_for(quality, is_heavy=False),
+                contract="raw",
+            ))
         if has_ribbon:
             p_orn_in, box_orn, asp_orn = _prepare_part_crop(orig, bbox_of(M["ribbon"]) or garment_bb, work_dir, "w1_ribbon", target_long_edge=part_long_edge)
             w1_boxes["ribbon"] = box_orn
@@ -620,21 +716,22 @@ def run_p1_pipeline(
             num_candidates=_cands_for(quality, is_heavy=True),
             contract="raw",
         ))
-        w1_boxes["collar"] = bx_sh
-        w1a_jobs.append(NB3Job(
-            tag="w1_collar",
-            prompt=(
-                f"{BF_LOCK.format(aspect=asp_sh)} "
-                "FRONT COLLAR ONLY. Keep precisely the front-facing collar folds that lie OVER the neck and clavicles, "
-                "owning the sharp skin-facing neckline ink stroke once with sufficient cloth past the V junction to hide the neck overlap. "
-                f"Preserve the central exposed skin window as transparency. No rear collar, torso, sleeves, skin, hair or ornament. {BF_RGBA}"
-            ),
-            images=[p_sh_in],
-            aspect=asp_sh,
-            image_size=img_sz,
-            num_candidates=_cands_for(quality, is_heavy=False),
-            contract="raw",
-        ))
+        if "w1_collar" not in skip_set:
+            w1_boxes["collar"] = bx_sh
+            w1a_jobs.append(NB3Job(
+                tag="w1_collar",
+                prompt=(
+                    f"{BF_LOCK.format(aspect=asp_sh)} "
+                    "FRONT COLLAR ONLY. Keep precisely the front-facing collar folds that lie OVER the neck and clavicles, "
+                    "owning the sharp skin-facing neckline ink stroke once with sufficient cloth past the V junction to hide the neck overlap. "
+                    f"Preserve the central exposed skin window as transparency. No rear collar, torso, sleeves, skin, hair or ornament. {BF_RGBA}"
+                ),
+                images=[p_sh_in],
+                aspect=asp_sh,
+                image_size=img_sz,
+                num_candidates=_cands_for(quality, is_heavy=False),
+                contract="raw",
+            ))
         if has_ribbon:
             p_rb_in, bx_rb, asp_rb = _prepare_part_crop(orig, bbox_of(M["ribbon"]) or bx_sh, work_dir, "w1_ribbon", target_long_edge=part_long_edge)
             w1_boxes["ribbon"] = bx_rb
@@ -678,6 +775,8 @@ def run_p1_pipeline(
                 "BOTH LEGS ONLY. Extend upper thighs smoothly upward ~80-100px behind the skirt hem with clean skin/stocking shading and zero baked skirt cast shadow; keep the gap between left and right legs transparent."
             ))
         for fb_key, own_m, en_desc in fb_limb_specs:
+            if f"w1_{fb_key}" in skip_set:
+                continue
             p_in, bx, asp = _prepare_part_crop(orig, bbox_of(own_m) or full_bb, work_dir, f"w1_{fb_key}", target_long_edge=part_long_edge)
             w1_boxes[fb_key] = bx
             w1a_jobs.append(NB3Job(
@@ -707,7 +806,8 @@ def run_p1_pipeline(
                 contract="raw",
             ))
 
-    w1b_tags = {"w1_front_hair", "w1_side_hair_R", "w1_side_hair_L"}
+    _apply_plan_prompt_overrides(w1a_jobs, plan)
+    w1b_tags = {"w1_front_hair", "w1_side_hair_R", "w1_side_hair_L"} - skip_set
     w2_expected = {"w2_mouth_closed", "w2_mouth_upper", "w2_mouth_lower", "w2_mouth_inner"}
     for s in "RL":
         w2_expected.add(f"w2_brow_{s}")
@@ -724,10 +824,11 @@ def run_p1_pipeline(
     # ------------------------------------------------------------------
     # Wave 1b: Second-Hop Front/Side Hair Split from Verified M0 Assembly Alone
     # ------------------------------------------------------------------
-    if m0_candidate:
-        if not os.path.isfile(m0_candidate):
-            raise FileNotFoundError(f"Explicit --m0-candidate not found: {m0_candidate}")
-        m0_ref_path = os.path.abspath(m0_candidate)
+    m0_explicit = m0_candidate or selected_overrides.get("w1_hair_m0")
+    if m0_explicit:
+        if not os.path.isfile(m0_explicit):
+            raise FileNotFoundError(f"Explicit M0 candidate not found: {m0_explicit}")
+        m0_ref_path = os.path.abspath(m0_explicit)
         m0_placed = macro_place(load_rgba(m0_ref_path), w1_boxes["hair_m0"], (W, H))
     else:
         m0_placed, m0_best_path = _pick_best_candidate_with_path(
@@ -740,6 +841,11 @@ def run_p1_pipeline(
             palette=palette,
         )
         m0_ref_path = m0_best_path or w1a_out["w1_hair_m0"][0]
+    diagnostics["candidates"]["w1_hair_m0"] = {
+        "all": list(w1a_out["w1_hair_m0"]),
+        "selected": m0_ref_path,
+        "explicit_override": bool(m0_explicit),
+    }
 
     m0_crop_rgba = load_rgba(m0_ref_path)
     m0_a = m0_crop_rgba[..., 3:4].astype(np.float32) / 255.0
@@ -774,8 +880,9 @@ def run_p1_pipeline(
             ),
         }
 
-    w1b_jobs = [
-        NB3Job(
+    w1b_jobs: List[NB3Job] = []
+    if "w1_front_hair" not in skip_set:
+        w1b_jobs.append(NB3Job(
             tag="w1_front_hair",
             prompt=(
                 f"{HAIR_LOCK} Keep ONLY the upper {hair_color_desc} crown cap and central forehead bangs from this front-hair assembly: "
@@ -789,8 +896,9 @@ def run_p1_pipeline(
             image_size=img_sz,
             num_candidates=_cands_for(quality, is_heavy=False),
             contract="raw",
-        ),
-        NB3Job(
+        ))
+    if "w1_side_hair_R" not in skip_set:
+        w1b_jobs.append(NB3Job(
             tag="w1_side_hair_R",
             prompt=(
                 f"{HAIR_LOCK} Isolate just ONE {hair_color_desc} side lock on the VIEWER LEFT: the outer hanging ear-front side bundle only. "
@@ -806,8 +914,9 @@ def run_p1_pipeline(
             image_size=img_sz,
             num_candidates=_cands_for(quality, is_heavy=True),
             contract="raw",
-        ),
-        NB3Job(
+        ))
+    if "w1_side_hair_L" not in skip_set:
+        w1b_jobs.append(NB3Job(
             tag="w1_side_hair_L",
             prompt=(
                 f"{HAIR_LOCK} Isolate just ONE {hair_color_desc} side lock on the VIEWER RIGHT: the outer hanging ear-front side bundle only. "
@@ -823,16 +932,19 @@ def run_p1_pipeline(
             image_size=img_sz,
             num_candidates=_cands_for(quality, is_heavy=True),
             contract="raw",
-        ),
-    ]
+        ))
+    _apply_plan_prompt_overrides(w1b_jobs, plan)
     w1b_only = (only_set & w1b_tags) if only_set else None
-    w1b_out = runner.generate_batch(w1b_jobs, concurrency=concurrency, only=w1b_only)
+    w1b_out = runner.generate_batch(w1b_jobs, concurrency=concurrency, only=w1b_only) if w1b_jobs else {}
     w1_out = {**w1a_out, **w1b_out}
 
-    # Reconstruct Wave 1 layers (NEVER stack M0 beneath F/R/L; preserve natural warm translucent hair tips!)
-    front_hair = _pick_best_candidate(
-        w1_out["w1_front_hair"], w1_boxes["front_hair"], (W, H), orig, M["front_hair"] & (~M["brow"]), "front_hair", palette=palette
-    )
+    # Reconstruct Wave 1 layers (NEVER stack M0 beneath F/R/L; when both side hairs & w1_front_hair are skipped, M0 is FrontBangs directly)
+    if "w1_front_hair" in w1_out:
+        front_hair = _pick_job(
+            "w1_front_hair", w1_out["w1_front_hair"], w1_boxes["front_hair"], M["front_hair"] & (~M["brow"]), "front_hair", pal=palette
+        )
+    else:
+        front_hair = keep_single_main_component(m0_placed.copy())
 
     face_cy = 0.5 * (face_bb[1] + face_bb[3])
     half_dummy = np.full((H, W, 4), 255, np.uint8)
@@ -848,52 +960,59 @@ def run_p1_pipeline(
         yy_grid >= int(face_bb[1] + 0.30 * face_h)
     )
 
-    side_R = _pick_best_candidate(
-        w1_out["w1_side_hair_R"], w1_boxes["side_hair"], (W, H), orig, M["side_hair"] & side_half_mask["R"],
-        "side_hair_R", palette=palette, forbid_mask=side_forbid_bangs,
-    )
-    side_L = _pick_best_candidate(
-        w1_out["w1_side_hair_L"], w1_boxes["side_hair"], (W, H), orig, M["side_hair"] & side_half_mask["L"],
-        "side_hair_L", palette=palette, forbid_mask=side_forbid_bangs,
-    )
-    side_R[~side_half_mask["R"]] = 0
-    side_L[~side_half_mask["L"]] = 0
-    side_R[:fh_y_cut, fh_x0:fh_x1] = 0
-    side_L[:fh_y_cut, fh_x0:fh_x1] = 0
-    side_R = keep_single_main_component(side_R)
-    side_L = keep_single_main_component(side_L)
+    if "w1_side_hair_R" in w1_out:
+        side_R = _pick_job(
+            "w1_side_hair_R", w1_out["w1_side_hair_R"], w1_boxes["side_hair"], M["side_hair"] & side_half_mask["R"],
+            "side_hair_R", pal=palette, forbid_mask=side_forbid_bangs,
+        )
+        side_R[~side_half_mask["R"]] = 0
+        side_R[:fh_y_cut, fh_x0:fh_x1] = 0
+        side_R = keep_single_main_component(side_R)
+    else:
+        side_R = np.zeros((H, W, 4), np.uint8)
+
+    if "w1_side_hair_L" in w1_out:
+        side_L = _pick_job(
+            "w1_side_hair_L", w1_out["w1_side_hair_L"], w1_boxes["side_hair"], M["side_hair"] & side_half_mask["L"],
+            "side_hair_L", pal=palette, forbid_mask=side_forbid_bangs,
+        )
+        side_L[~side_half_mask["L"]] = 0
+        side_L[:fh_y_cut, fh_x0:fh_x1] = 0
+        side_L = keep_single_main_component(side_L)
+    else:
+        side_L = np.zeros((H, W, 4), np.uint8)
 
     # FaceBase & Neck: keep NB3 shadow-relit forehead/chin surfaces clean without pasting dark cast hair shadows back!
-    face_base = _pick_best_candidate(
+    face_base = _pick_job(
+        "w1_face_base",
         w1_out["w1_face_base"],
         w1_boxes["face_base"],
-        (W, H),
-        orig,
         M["face"] & (~(M["eye"] | M["brow"] | M["mouth"] | M["front_hair"] | M["side_hair"])),
         "face_base",
-        palette=palette,
+        pal=palette,
     )
-    neck_layer = _pick_best_candidate(
-        w1_out["w1_neck"], w1_boxes["neck"], (W, H), orig, M["neck"], "neck", palette=palette
+    neck_layer = (
+        _pick_job("w1_neck", w1_out["w1_neck"], w1_boxes["neck"], M["neck"], "neck", pal=palette)
+        if "w1_neck" in w1_out else None
     )
 
     ear_R = ear_L = None
-    if has_ears:
-        ear_nb3 = _pick_best_candidate(w1_out["w1_ears"], w1_boxes["ear"], (W, H), orig, M["ear"], "ear_R", max_cc=2)
+    if has_ears and "w1_ears" in w1_out:
+        ear_nb3 = _pick_job("w1_ears", w1_out["w1_ears"], w1_boxes["ear"], M["ear"], "ear_R", max_cc=2)
         ear_R, ear_L = split_lr_by_line(ear_nb3, (face_cx, face_cy), tilt_deg=gamma, gap_px=8.0)
         ear_R, ear_L = keep_single_main_component(ear_R), keep_single_main_component(ear_L)
 
     ponytail_layer = None
     count_tails = 1
-    if has_ponytail:
+    if has_ponytail and "w1_ponytail" in w1_out:
         from tail_axes import twin_masks
         count_tails = 2 if twin_masks(M["ponytail"], face_cx) else 1
-        ponytail_layer = _pick_best_candidate(
-            w1_out["w1_ponytail"], w1_boxes["ponytail"], (W, H), orig, M["ponytail"], "ponytail", max_cc=count_tails
+        ponytail_layer = _pick_job(
+            "w1_ponytail", w1_out["w1_ponytail"], w1_boxes["ponytail"], M["ponytail"], "ponytail", max_cc=count_tails
         )
 
-    back_raw = _pick_best_candidate(
-        w1_out["w1_back_hair"], w1_boxes["back_hair"], (W, H), orig, M["back_hair"], "back_hair", max_cc=2
+    back_raw = _pick_job(
+        "w1_back_hair", w1_out["w1_back_hair"], w1_boxes["back_hair"], M["back_hair"], "back_hair", max_cc=2
     )
 
     # ------------------------------------------------------------------
@@ -1154,6 +1273,7 @@ def run_p1_pipeline(
         ),
     ])
 
+    _apply_plan_prompt_overrides(w2_jobs, plan)
     w2_only = (only_set & w2_expected) if only_set else None
     w2_out = runner.generate_batch(w2_jobs, concurrency=concurrency, only=w2_only)
 
@@ -1175,35 +1295,35 @@ def run_p1_pipeline(
             out[~s_mask] = 0
             return out
 
-        white = _clip_side(_pick_best_candidate(w2_out[f"w2_eye_{s}_white"], eb, (W, H), orig, roi_unocc, f"eye_white_{s}"))
+        white = _clip_side(_pick_job(f"w2_eye_{s}_white", w2_out[f"w2_eye_{s}_white"], eb, roi_unocc, f"eye_white_{s}"))
         white, _ = align_photometric_stack(white, face_base, orig, roi_unocc)
 
-        iris = _clip_side(_pick_best_candidate(w2_out[f"w2_eye_{s}_iris"], eb, (W, H), orig, roi_unocc, f"iris_{s}"))
+        iris = _clip_side(_pick_job(f"w2_eye_{s}_iris", w2_out[f"w2_eye_{s}_iris"], eb, roi_unocc, f"iris_{s}"))
         iris, _ = align_photometric_stack(iris, pm_over(white, face_base), orig, roi_unocc, clip_mask_alpha=white[..., 3])
 
         bg_wi = pm_over(
             np.concatenate([iris[..., :3], np.uint8(np.round(iris[..., 3].astype(np.float32) * (white[..., 3].astype(np.float32) / 255.0)))[..., None]], -1),
             pm_over(white, face_base),
         )
-        lo = _clip_side(_pick_best_candidate(w2_out[f"w2_eye_{s}_lower"], eb, (W, H), orig, roi_unocc, f"eye_lower_lash_{s}"))
+        lo = _clip_side(_pick_job(f"w2_eye_{s}_lower", w2_out[f"w2_eye_{s}_lower"], eb, roi_unocc, f"eye_lower_lash_{s}"))
         lo, _ = align_photometric_stack(lo, bg_wi, orig, roi_unocc)
 
         hook = None
         if eyeliner_hook_split and f"w2_eye_{s}_hook" in w2_out:
-            hk_cand = _clip_side(_pick_best_candidate(w2_out[f"w2_eye_{s}_hook"], eb, (W, H), orig, roi_unocc, f"outer_corner_hook_{s}"))
+            hk_cand = _clip_side(_pick_job(f"w2_eye_{s}_hook", w2_out[f"w2_eye_{s}_hook"], eb, roi_unocc, f"outer_corner_hook_{s}"))
             if int((hk_cand[..., 3] > 24).sum()) >= 8:
                 hook, _ = align_photometric_stack(hk_cand, pm_over(lo, bg_wi), orig, roi_unocc)
                 hook = keep_single_main_component(_clip_side(hook))
 
         bg_pre_up = pm_over(hook, pm_over(lo, bg_wi)) if hook is not None else pm_over(lo, bg_wi)
-        up = _clip_side(_pick_best_candidate(w2_out[f"w2_eye_{s}_upper"], eb, (W, H), orig, roi_unocc, f"eye_upper_lash_{s}"))
+        up = _clip_side(_pick_job(f"w2_eye_{s}_upper", w2_out[f"w2_eye_{s}_upper"], eb, roi_unocc, f"eye_upper_lash_{s}"))
         up, _ = align_photometric_stack(up, bg_pre_up, orig, roi_unocc)
 
-        eye_closed, diagnostics["references"][f"eye_closed_{s}"] = _route_candidates_or_raise(
-            w2_out[f"w2_eye_{s}_closed"], eb, (W, H), face_base, M[f"eye_{s}"], f"eye_closed_{s}", side_mask=s_mask
+        eye_closed, diagnostics["references"][f"eye_closed_{s}"] = _route_job(
+            f"w2_eye_{s}_closed", w2_out[f"w2_eye_{s}_closed"], eb, face_base, M[f"eye_{s}"], f"eye_closed_{s}", side_mask=s_mask
         )
-        eye_smile, diagnostics["references"][f"eye_smile_{s}"] = _route_candidates_or_raise(
-            w2_out[f"w2_eye_{s}_smile"], eb, (W, H), face_base, M[f"eye_{s}"], f"eye_smile_{s}", side_mask=s_mask
+        eye_smile, diagnostics["references"][f"eye_smile_{s}"] = _route_job(
+            f"w2_eye_{s}_smile", w2_out[f"w2_eye_{s}_smile"], eb, face_base, M[f"eye_{s}"], f"eye_smile_{s}", side_mask=s_mask
         )
 
         # EyeTopShadow: soft local crease shading just above upper lash
@@ -1225,7 +1345,7 @@ def run_p1_pipeline(
 
         # Native Eyebrow (preserve NB3 brush taper & multi-tone ink; zero procedural restroke!)
         bb_br = mboxes[f"brow_{s}"]
-        br_raw = _clip_side(_pick_best_candidate(w2_out[f"w2_brow_{s}"], bb_br, (W, H), orig, M[f"brow_{s}"], f"brow_{s}", palette=palette))
+        br_raw = _clip_side(_pick_job(f"w2_brow_{s}", w2_out[f"w2_brow_{s}"], bb_br, M[f"brow_{s}"], f"brow_{s}", pal=palette))
         br_clean = keep_single_main_component(br_raw)
         brows_built[s] = br_clean
         diagnostics["brows"][s] = _measure_brow_quality(br_clean, palette["skin_rgb"])
@@ -1256,19 +1376,19 @@ def run_p1_pipeline(
                     diagnostics["brows"][s]["mirrored_from_opposite"] = opp
 
     # Native Mouth 5-piece set (contract-routed MouthClosed + native MouthUpper/MouthLower/MouthInner + PS MouthMask)
-    mouth_closed, mc_info = _route_candidates_or_raise(
-        w2_out["w2_mouth_closed"], mb, (W, H), face_base, M["mouth"], "mouth_closed"
+    mouth_closed, mc_info = _route_job(
+        "w2_mouth_closed", w2_out["w2_mouth_closed"], mb, face_base, M["mouth"], "mouth_closed"
     )
     diagnostics["references"]["mouth_closed"] = mc_info
 
     mouth_upper = keep_single_main_component(
-        _pick_best_candidate(w2_out["w2_mouth_upper"], mb, (W, H), orig, M["mouth"], "mouth_upper_lip")
+        _pick_job("w2_mouth_upper", w2_out["w2_mouth_upper"], mb, M["mouth"], "mouth_upper_lip")
     )
     mouth_lower = keep_single_main_component(
-        _pick_best_candidate(w2_out["w2_mouth_lower"], mb, (W, H), orig, M["mouth"], "mouth_lower_lip")
+        _pick_job("w2_mouth_lower", w2_out["w2_mouth_lower"], mb, M["mouth"], "mouth_lower_lip")
     )
     mouth_inner = keep_single_main_component(
-        _pick_best_candidate(w2_out["w2_mouth_inner"], mb, (W, H), orig, M["mouth"], "mouth_inner")
+        _pick_job("w2_mouth_inner", w2_out["w2_mouth_inner"], mb, M["mouth"], "mouth_inner")
     )
 
     # Derive PS-preview sqrt-encoded MouthMask strictly enclosed between native MouthUpper and MouthLower centerlines
@@ -1345,10 +1465,39 @@ def run_p1_pipeline(
             clean_soft(role, rgba)
         if rgba is None or int((rgba[..., 3] > 0).sum()) == 0:
             return
+        final_name = layer_labels.get(role, name)
         meta = {"role": role, "group": group, "clip_to": clip_to}
         if max_cc > 1:
             meta["whitelist_max_cc"] = max_cc
-        stack.append((PSDLayer(name=name, rgba=rgba, visible=visible, clipping=(clip_to is not None)), meta))
+        stack.append((PSDLayer(name=final_name, rgba=rgba, visible=visible, clipping=(clip_to is not None)), meta))
+
+    def _apply_place_below(items: List[Tuple[PSDLayer, Dict]]) -> List[Tuple[PSDLayer, Dict]]:
+        if not place_below:
+            return items
+        resolved: List[str] = []
+        seen = set()
+
+        def _visit(role: str, active: set) -> None:
+            if role in seen or role not in place_below or role in active:
+                return
+            _visit(place_below[role], active | {role})
+            seen.add(role)
+            resolved.append(role)
+
+        for mover in place_below:
+            _visit(mover, set())
+        out = list(items)
+        for mover in resolved:
+            tgt = place_below[mover]
+            if not any(m["role"] == tgt for _, m in out):
+                continue
+            mov_items = [it for it in out if it[1]["role"] == mover]
+            if not mov_items:
+                continue
+            out = [it for it in out if it[1]["role"] != mover]
+            tgt_idx = next(i for i, (_, m) in enumerate(out) if m["role"] == tgt)
+            out[tgt_idx:tgt_idx] = mov_items
+        return out
 
     _push("后发_BackHair", "back_hair", "back_hair", back_raw, max_cc=2 if is_long_back_hair else 1)
     if has_ponytail and ponytail_layer is not None:
@@ -1369,57 +1518,59 @@ def run_p1_pipeline(
         _push(f"左{ear_lbl}_EarL", "ear_L", "ear_L", ear_L)
 
     if tier == "head":
-        body_layer = _pick_best_candidate(w1_out["w1_body"], w1_boxes["body"], (W, H), orig, M["shirt"], "body")
+        body_layer = _pick_job("w1_body", w1_out["w1_body"], w1_boxes["body"], M["shirt"], "body")
         _push("衬衫身体_Body", "body", "body", body_layer)
         _push("脖子_Neck", "neck", "neck", neck_layer)
         if "w1_collar" in w1_out:
-            col_nb3 = _pick_best_candidate(w1_out["w1_collar"], w1_boxes["collar"], (W, H), orig, M["shirt"], "collar", max_cc=2)
+            col_nb3 = _pick_job("w1_collar", w1_out["w1_collar"], w1_boxes["collar"], M["shirt"], "collar", max_cc=2)
             if int((col_nb3[..., 3] > 32).sum()) >= 32:
                 _push("前衣领_Collar", "collar", "body", col_nb3, max_cc=2)
         if "w1_ribbon" in w1_out:
-            orn_nb3 = _pick_best_candidate(w1_out["w1_ribbon"], w1_boxes["ribbon"], (W, H), orig, M["ribbon"], "ribbon")
+            orn_nb3 = _pick_job("w1_ribbon", w1_out["w1_ribbon"], w1_boxes["ribbon"], M["ribbon"], "ribbon")
             _push("胸前挂饰_Ornament", "ribbon", "ribbon", orn_nb3)
         if "w1_pendant" in w1_out:
-            pd_nb3 = _pick_best_candidate(w1_out["w1_pendant"], w1_boxes["pendant"], (W, H), orig, pendant_m, "pendant")
+            pd_nb3 = _pick_job("w1_pendant", w1_out["w1_pendant"], w1_boxes["pendant"], pendant_m, "pendant")
             _push("独立挂件_Pendant", "pendant", "pendant", pd_nb3)
     else:
         if "w1_leg" in w1_out:
-            leg_nb3 = _pick_best_candidate(w1_out["w1_leg"], w1_boxes["leg"], (W, H), orig, M["leg"], "leg_R", max_cc=2)
+            leg_nb3 = _pick_job("w1_leg", w1_out["w1_leg"], w1_boxes["leg"], M["leg"], "leg_R", max_cc=2)
             leg_R, leg_L = split_lr_by_line(leg_nb3, (face_cx, 0.75 * H), tilt_deg=0.0, gap_px=4.0)
             _push("右腿_LegR", "leg_R", "leg_R", keep_single_main_component(leg_R))
             _push("左腿_LegL", "leg_L", "leg_L", keep_single_main_component(leg_L))
         if "w1_skirt" in w1_out:
-            sk_l = _pick_best_candidate(w1_out["w1_skirt"], w1_boxes["skirt"], (W, H), orig, M["skirt"], "skirt")
+            sk_l = _pick_job("w1_skirt", w1_out["w1_skirt"], w1_boxes["skirt"], M["skirt"], "skirt")
             _push("百褶裙_Skirt", "skirt", "skirt", sk_l)
         if "w1_shirt" in w1_out:
-            sh_l = _pick_best_candidate(w1_out["w1_shirt"], w1_boxes["shirt"], (W, H), orig, M["shirt"], "shirt")
+            sh_l = _pick_job("w1_shirt", w1_out["w1_shirt"], w1_boxes["shirt"], M["shirt"], "shirt")
             _push("衬衫躯干_Shirt", "shirt", "shirt", sh_l)
         _push("脖子_Neck", "neck", "neck", neck_layer)
         if "w1_collar" in w1_out:
-            col_l = _pick_best_candidate(w1_out["w1_collar"], w1_boxes["collar"], (W, H), orig, M["shirt"], "collar", max_cc=2)
+            col_l = _pick_job("w1_collar", w1_out["w1_collar"], w1_boxes["collar"], M["shirt"], "collar", max_cc=2)
             if int((col_l[..., 3] > 32).sum()) >= 32:
                 _push("前衣领_Collar", "collar", "shirt", col_l, max_cc=2)
         if "w1_ribbon" in w1_out:
-            rb_l = _pick_best_candidate(w1_out["w1_ribbon"], w1_boxes["ribbon"], (W, H), orig, M["ribbon"], "ribbon")
+            rb_l = _pick_job("w1_ribbon", w1_out["w1_ribbon"], w1_boxes["ribbon"], M["ribbon"], "ribbon")
             _push("领结_Ribbon", "ribbon", "ribbon", rb_l)
         for s, cn in (("R", "右"), ("L", "左")):
             if f"w1_arm_{s}" in w1_out:
                 arm_pad_r = max(12, min(48, int(round(0.14 * face_h))))
                 arm_allow = cv2.dilate(M[f"arm_{s}"].astype(np.uint8), disk(arm_pad_r)).astype(bool)
                 arm_forbid = (M.get("coat", np.zeros((H, W), bool)) | M["shirt"]) & (~arm_allow)
-                ar_l = _pick_best_candidate(
-                    w1_out[f"w1_arm_{s}"], w1_boxes[f"arm_{s}"], (W, H), orig, M[f"arm_{s}"], f"arm_{s}",
+                ar_l = _pick_job(
+                    f"w1_arm_{s}", w1_out[f"w1_arm_{s}"], w1_boxes[f"arm_{s}"], M[f"arm_{s}"], f"arm_{s}",
                     forbid_mask=arm_forbid,
                 )
                 _push(f"{cn}臂_Arm{s}", f"arm_{s}", f"arm_{s}", ar_l)
         if "w1_coat_flap" in w1_out:
-            cf_nb3 = _pick_best_candidate(w1_out["w1_coat_flap"], w1_boxes["coat_flap"], (W, H), orig, M["coat"], "coat_flap_R", max_cc=2)
+            cf_nb3 = _pick_job("w1_coat_flap", w1_out["w1_coat_flap"], w1_boxes["coat_flap"], M["coat"], "coat_flap_R", max_cc=2)
             cf_R, cf_L = split_lr_by_line(cf_nb3, (face_cx, 0.5 * H), tilt_deg=0.0, gap_px=8.0)
             _push("右外套翻领_CoatFlapR", "coat_flap_R", "coat_flap_R", keep_single_main_component(cf_R))
             _push("左外套翻领_CoatFlapL", "coat_flap_L", "coat_flap_L", keep_single_main_component(cf_L))
         if "w1_pendant" in w1_out:
-            pd_l = _pick_best_candidate(w1_out["w1_pendant"], w1_boxes["pendant"], (W, H), orig, pendant_m, "pendant")
+            pd_l = _pick_job("w1_pendant", w1_out["w1_pendant"], w1_boxes["pendant"], pendant_m, "pendant")
             _push("独立挂件_Pendant", "pendant", "pendant", pd_l)
+
+    stack = _apply_place_below(stack)
 
     _push("脸_Face", "face_base", "face", face_base)
     _push("右腮红_BlushR", "cheek_blush", "face", blush_R)
@@ -1469,10 +1620,13 @@ def run_p1_pipeline(
             "pipeline_version": "9.3",
             "mouth_render": "native",
             "back_hair_style": "inner_strands",
+            "skip_jobs": sorted(skip_set),
+            "place_below": place_below,
             "eyeliner_hook_split": bool(eyeliner_hook_split),
             "transbrow_recommended": plan["transbrow_recommended"],
             "palette": plan["palette"],
         },
+        collar_y=plan.get("collar_y"),
     )
 
     del psd_layers, stack

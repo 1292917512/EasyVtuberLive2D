@@ -456,7 +456,11 @@ def run_g7_stress_renders(
     front_small = _comp_roles_hbox({"front_hair"})
     ear_roles = {r for r in role_map if r.startswith("ear_")}
     t1 = _render_stain_tile(_comp_roles_hbox({"face_base"}), fg_hair_small, "[1] Face under Hair (Yellow=hidden margin, Cyan=hair)")
-    t2 = _render_stain_tile(_comp_roles_hbox(ear_roles), fg_hair_small, "[2] Ears under Hair (Yellow=hidden ear root, Cyan=hair)")
+    t2 = _render_stain_tile(
+        _comp_roles_hbox(ear_roles),
+        _comp_roles_hbox({"face_base", "front_hair", "side_hair_R", "side_hair_L"}),
+        "[2] Ears under Face+Hair (Yellow=hidden root, Cyan=occluder)",
+    )
     t3 = _render_stain_tile(_comp_roles_hbox({"side_hair_R", "side_hair_L"}), front_small, "[3] SideHair under FrontBangs (Yellow=root tongue)")
     t4 = _render_stain_tile(
         _comp_roles_hbox({"neck", "shirt", "body"}),

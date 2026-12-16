@@ -164,6 +164,7 @@ def execute(a):
             vowel_lipsync=True,
             flow_physics=dict(
                 rear_flow='auto',
+                skirt_flow=True,
                 iris_jelly=True,
                 lid_flick=True,
                 ahoge='auto',

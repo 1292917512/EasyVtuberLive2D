@@ -28,16 +28,21 @@ def apply(D,layers,links,pivots,active):
         g+=(_rot2d(g,(cx,hip),6.7*z)-g)*(.23+.77*upper)[...,None];g[...,0]+=z*.018*h;kfs.append(g)
     d.update(rest=rest,kfs=kfs)
     if 'NeckZ' in D:
-        collar=boxes.get('collar',boxes.get('shirt',boxes.get('body')))
-        if collar:
-            stop=float(pivots.get('measured_collar_y',collar[1]));pivots['collar_y']=stop
-            neck=D['NeckZ'];rn=rect_grid(neck['box'],24,2);w=smooth((stop-rn[...,1])/(.28*h))
-            neck.update(rest=rn,kfs=[rn+w[...,None]*(_rot2d(rn,pivots['head_pivot'],a*.5)-rn) for a in neck['bindings'][0][1]])
+        if 'measured_collar_y' in pivots:
+            stop=float(pivots['measured_collar_y'])
+        elif 'collar' in boxes:
+            stop=float(boxes['collar'][1])
+        else:
+            stop=float(pivots['collar_y'])
+        pivots['collar_y']=stop
+        neck=D['NeckZ'];rn=rect_grid(neck['box'],24,2);w=smooth((stop-rn[...,1])/(.28*h))
+        neck.update(rest=rn,kfs=[rn+w[...,None]*(_rot2d(rn,pivots['head_pivot'],a*.5)-rn) for a in neck['bindings'][0][1]])
     casts=[l for l in layers if l['role'].startswith('SkirtCast_')]
     if casts:
-        if 'Phys_Skirt' not in D:raise ValueError('skirt group is required for cast')
+        cast_parent='Phys_Skirt' if 'Phys_Skirt' in D else ('skirt' if 'skirt' in D else None)
+        if cast_parent is None:raise ValueError('skirt group is required for cast')
         bb=np.array([boxes[l['role']] for l in casts]);r=rect_grid([*(bb[:,:2].min(0)-12),*(bb[:,2:].max(0)+12)],4,8)
-        D['cast_surface']=dict(parent='Phys_Skirt',box=[*r[0,0],*r[-1,-1]],rest=r,kfs=[r],kind='body_part',bindings=[])
+        D['cast_surface']=dict(parent=cast_parent,box=[*r[0,0],*r[-1,-1]],rest=r,kfs=[r],kind='body_part',bindings=[])
         for l in casts:links[l['name']]='cast_surface'
     arms=[D[k] for k in ('arm_R','arm_L') if k in D]
     if arms:

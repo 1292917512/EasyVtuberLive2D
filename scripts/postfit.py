@@ -434,9 +434,18 @@ def fit_dict(r, config, input_sha256=''):
     if 'calibration' in r or r['preview_only'] or not r['rig_source'].startswith('tha4') or not all(teacher[k]['reliable'] for k in ('eye_wink_L','eye_wink_R','eye_happy_wink_L','eye_happy_wink_R','mouth')):
         raise ValueError('fresh reliable THA4 rig required')
     if config['source_sha256']!=r['geometry']['source_sha256']:raise ValueError('stale calibration')
-    allowed={'source_sha256','match_tangents','spatial_regularize','shoulder_extrapolate','mouth_open_floor','flow_physics','vowel_lipsync','mouth_anchor_form'}
+    allowed={'source_sha256','match_tangents','spatial_regularize','shoulder_extrapolate','mouth_open_floor','flow_physics','vowel_lipsync','mouth_anchor_form','collar_y'}
     if set(config)-allowed:raise ValueError('unknown calibration option: '+str(sorted(set(config)-allowed)))
     methods=[]
+    if config.get('collar_y') is not None:
+        cy_val=config['collar_y']
+        if isinstance(cy_val,bool) or not isinstance(cy_val,(int,float)) or float(cy_val)<=0.0:
+            raise ValueError('invalid collar_y')
+        cy_f=float(cy_val)
+        if isinstance(r.get('framing'),dict):r['framing']['collar_y']=cy_f
+        sp_fr=((r.get('head') or {}).get('spatial') or {}).get('framing')
+        if isinstance(sp_fr,dict):sp_fr['collar_y']=cy_f
+        methods.append(f'collar_y={cy_f:g}')
     shoulder_report=None
     if config.get('shoulder_extrapolate'):
         shoulder_report=extrapolate_shoulder_hair(r,config['shoulder_extrapolate'])
