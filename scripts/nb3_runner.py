@@ -267,6 +267,49 @@ def sanitize_nb3_transparency(rgba: np.ndarray, corner_patch: int = 12, tol: flo
 # ============================================================================
 # Pluggable Backend Adapters (Explicit Selection Only — No Implicit Guessing)
 # ============================================================================
+# Jobs that benefit from #00FF00 green-screen + P0 ridge unmixing (white fabric / white fur vulnerable to white-bg flood-fill).
+_ALIYUN_GREEN_TAGS = {
+    "w1_ponytail", "w1_skirt", "w1_shirt", "w1_collar", "w1_arm_R", "w1_arm_L",
+}
+
+
+def _adapt_aliyun_prompt_to_green_screen(prompt: str) -> str:
+    """Adapt RGBA-transparency instructions to a flat #00FF00 chroma-key backdrop for RGB-only image models."""
+    g = str(prompt)
+    pairs = [
+        ("Output ONE lossless RGBA PNG with true 8-bit alpha.", "Output ONE clean cel-shaded layer painted on a pure green screen."),
+        ("Output one lossless native RGBA PNG with a true 8-bit alpha channel.", "Output one clean cel-shaded layer painted on a pure green screen."),
+        ("Outside the requested hair alpha is zero.", "Outside the requested hair is flat pure #00FF00 green."),
+        ("Outside this layer alpha is exactly zero.", "Outside this layer is flat pure #00FF00 green."),
+        ("No checkerboard, solid background, matte, cast shadow, border or label.", "No checkerboard, gradient, cast shadow, border or label — only flat #00FF00 green."),
+        ("No painted backdrop, transparency grid, text, guides, other islands, frame, halo or drop shadow.", "No checkerboard grid, text, guides, other islands, frame, halo or drop shadow — only flat #00FF00 green."),
+        ("real air gaps between loops or tails as true transparency", "real air gaps between loops or tails filled with solid #00FF00 green"),
+        ("open air gaps", "open #00FF00 green gaps"),
+        ("true transparency", "solid #00FF00 green background"),
+        ("real transparency", "solid #00FF00 green background"),
+        ("transparent background", "solid #00FF00 green background"),
+        ("alpha = 0", "solid #00FF00 green"),
+        ("alpha=0", "solid #00FF00 green"),
+        ("alpha is exactly zero", "solid #00FF00 green"),
+        ("alpha is zero", "solid #00FF00 green"),
+        ("is completely empty", "is flat pure #00FF00 green"),
+        ("stays completely empty", "is flat pure #00FF00 green"),
+        ("transparent", "solid #00FF00 background"),
+        ("Keep clean antialiasing only where appropriate.", "Keep clean antialiased edges directly against the flat #00FF00 background."),
+    ]
+    for a, b in pairs:
+        g = g.replace(a, b)
+    # Clean any residual standalone alpha wording that contradicts green screen
+    g = g.replace("alpha channel", "clean edges").replace("8-bit alpha", "clean edges")
+    g += (
+        " CRITICAL BACKGROUND FORMAT: The output is an opaque RGB illustration on a single uniform, flat, pure chroma-key green "
+        "background (#00FF00, exact RGB 0,255,0). Every pixel outside the requested layer's silhouette MUST be solid #00FF00 with "
+        "zero gradient, zero glow, zero vignette, zero shadow and zero checkerboard. Never paint white, gray or black outside the "
+        "requested part. Keep the exact framing, scale and pixel coordinates of image 1."
+    )
+    return g
+
+
 VALID_BACKENDS: Tuple[str, ...] = ("cohub", "gemini", "openai", "aliyun", "command", "manual")
 
 
@@ -473,7 +516,7 @@ class NB3Runner:
         return data, saved
 
     # ------------------------------------------------------------------ Backend 3.5: Aliyun DashScope (Mengli fork)
-    def _call_aliyun_rest(self, prompt: str, images: Sequence[str], aspect: str, image_size: str, dst_prefix: str) -> Tuple[Dict, List[str]]:
+    def _call_aliyun_rest(self, prompt: str, images: Sequence[str], aspect: str, image_size: str, dst_prefix: str, tag: str = "") -> Tuple[Dict, List[str]]:
         from io import BytesIO
         from urllib.parse import urlparse
         api_key = (
@@ -511,12 +554,28 @@ class NB3Runner:
         }
         req_size = _SIZE_MAP.get(str(aspect).strip(), None)
 
+        cg_mode = os.environ.get("ALIYUN_CHROMA_GREEN", "auto").strip().lower()
+        base_tag = tag.split("_", 0)[0]
+        # token format in cache is f"{job.tag}_{fp16}_{suffix}" -> recover original job.tag prefix
+        job_tag = tag
+        for cand_tag in _ALIYUN_GREEN_TAGS:
+            if tag == cand_tag or tag.startswith(cand_tag + "_"):
+                job_tag = cand_tag
+                break
+        if cg_mode == "1":
+            use_green = True
+        elif cg_mode == "0":
+            use_green = False
+        else:
+            # auto: white cloth + fluffy white cat tail use green screen (prevents white flood-fill holes);
+            # hair, skin, cat ears and dark-blue ornaments use white backdrop (truer hair/skin hues).
+            use_green = job_tag in _ALIYUN_GREEN_TAGS
         target_wh = None
         content = []
         for idx, p in enumerate(images[:3]):
             im = Image.open(p)
             if im.mode == "RGBA":
-                bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+                bg = Image.new("RGBA", im.size, (0, 255, 0, 255) if use_green else (255, 255, 255, 255))
                 im = Image.alpha_composite(bg, im).convert("RGB")
             else:
                 im = im.convert("RGB")
@@ -530,6 +589,8 @@ class NB3Runner:
             buf = BytesIO()
             im.save(buf, format="PNG")
             content.append({"image": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")})
+        if use_green:
+            prompt = _adapt_aliyun_prompt_to_green_screen(prompt)
         content.append({"text": prompt})
 
         import time as _time
@@ -539,6 +600,7 @@ class NB3Runner:
         variants = [
             base_params,
             {k: v for k, v in base_params.items() if k != "prompt_extend"},
+            {k: v for k, v in base_params.items() if k not in ("prompt_extend", "size")},
         ]
         last_err = ""
         timeout_s = float(os.environ.get("ALIYUN_TIMEOUT", str(self.timeout_ms / 1000.0)))
@@ -568,13 +630,21 @@ class NB3Runner:
                         raw = rr.read()
                 else:
                     raw = base64.b64decode(src_u.split(",", 1)[-1])
-                im = Image.open(BytesIO(raw)).convert("RGB")
+                im_raw = Image.open(BytesIO(raw))
+                raw_mode = im_raw.mode
+                im = im_raw.convert("RGB")
                 raw_size = im.size
                 if target_wh and im.size != target_wh:
                     im = im.resize(target_wh, Image.LANCZOS)
                 dst = f"{dst_prefix}_0.png"
-                im.save(dst, format="PNG")
-                return {"backend": "aliyun", "model": model, "variant": vi, "raw_size": list(raw_size), "saved_size": list(im.size)}, [dst] if _valid_png(dst) else []
+                if use_green:
+                    from p0_matte_defringe import matte as _p0_matte
+                    rgba_arr, est_bg = _p0_matte(im, mode="chroma")
+                    rgba_im = Image.fromarray(rgba_arr, "RGBA")
+                    rgba_im.save(dst, format="PNG")
+                else:
+                    im.save(dst, format="PNG")
+                return {"backend": "aliyun", "model": model, "variant": vi, "raw_mode": raw_mode, "chroma_green": use_green, "job_tag": job_tag, "raw_size": list(raw_size), "saved_size": list(im.size)}, [dst] if _valid_png(dst) else []
             except urllib.error.HTTPError as e:
                 last_err = f"HTTP {e.code}: {e.read().decode('utf-8', errors='ignore')[:300]}"
                 if vi + 1 < len(variants):
@@ -647,7 +717,7 @@ class NB3Runner:
                 elif self.backend == "cohub":
                     meta, pngs = self._call_cohub_cli(prompt_file, images, aspect, image_size, tmp_prefix)
                 elif self.backend == "aliyun":
-                    meta, pngs = self._call_aliyun_rest(prompt_final, images, aspect, image_size, tmp_prefix)
+                    meta, pngs = self._call_aliyun_rest(prompt_final, images, aspect, image_size, tmp_prefix, tag=tag)
                 elif self.backend == "command":
                     meta, pngs = self._call_command_template(prompt_file, images, aspect, image_size, tmp_prefix)
                 else:

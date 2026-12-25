@@ -154,6 +154,7 @@ def wrap_kinematics_and_2link_physics(
     pivots: Dict,
     tier: str,
     flow_plan: Optional[Dict] = None,
+    tail_parent: str = "HeadZ",
 ) -> List[str]:
     """Wrap P2 head/expression deformers in normalized [-1, 1] 2-link physics & VTS tracking deformers."""
     active_phys: List[str] = []
@@ -231,17 +232,24 @@ def wrap_kinematics_and_2link_physics(
         active_phys.append("side_hair")
 
     # 3. Ponytail 2-link pendulum (`ParamTailSwing1` x `ParamTailSwing2`)
+    # `tail_parent="BodyRoot"` (animal cat-tail mode): parent under pelvis/BodyRoot and freeze the
+    # inner THA4 head-lattice kfs to rest so head ParamAngleX/Y never drags the cat tail.
     from tail_axes import axes, swing
+    cat_tail_body = (str(tail_parent) == "BodyRoot")
     for suffix in ('', '_R', '_L'):
         g,role='tail'+suffix,'ponytail'+suffix
         if g not in D or role not in by_role:continue
+        if cat_tail_body:
+            rest_g = np.asarray(D[g]["rest"], np.float64)
+            D[g]["kfs"] = [rest_g.copy() for _ in D[g]["kfs"]]
+            D[g]["box"] = (float(rest_g[0, 0, 0]), float(rest_g[0, 0, 1]), float(rest_g[-1, -1, 0]), float(rest_g[-1, -1, 1]))
         roots=axes(by_role[role],f_center,_extremal_axis_from_alpha)
         tag=suffix.lstrip('_'); name='Phys_Tail'+tag
         box_t=_enclosing_box([D[g]],pad=44.)
         rest_t=rect_grid(box_t,12,16 if len(roots)==2 else 6)
         kfs_t=[untangle_lattice_if_folded(swing(rest_t,roots,f_center[0],p1,p2,_rot2d),rest_t)
                for p2 in p_keys for p1 in p_keys]
-        D[name]=dict(parent='HeadZ',rest=rest_t,kfs=kfs_t,box=box_t,kind='phys',
+        D[name]=dict(parent=('BodyRoot' if cat_tail_body else 'HeadZ'),rest=rest_t,kfs=kfs_t,box=box_t,kind='phys',
                      bindings=[(f'ParamTail{tag}Swing{i}',p_keys) for i in (1,2)])
         D[g]['parent']=name
         pivots[g+'_axes']=roots
@@ -758,7 +766,10 @@ def compile_one_variant(
         if np.isfinite(need[0]):
             D[n] = extend_deformer(D[n], need)
 
-    active_phys = wrap_kinematics_and_2link_physics(D, raw_layers, layer_def, pivots, tier=tier, flow_plan=flow_plan)
+    tail_parent_cfg = str(os.environ.get("P3_TAIL_PARENT") or manifest.get("tail_parent") or "HeadZ")
+    active_phys = wrap_kinematics_and_2link_physics(
+        D, raw_layers, layer_def, pivots, tier=tier, flow_plan=flow_plan, tail_parent=tail_parent_cfg
+    )
     has_spatial = bool(rig["head"].get("spatial"))
     if has_spatial:
         from spatial_teacher import bind as bind_spatial
@@ -981,7 +992,7 @@ def compile_one_variant(
                 raise ValueError('PNG roundtrip changed atlas pigment or coverage: '+target)
         tex_rel_paths.append(f"{name}.{page_size}/{tfn}")
 
-    physics3, phys_report = build_and_calibrate_physics3(active_phys)
+    physics3, phys_report = build_and_calibrate_physics3(active_phys, tail_parent=tail_parent_cfg)
     phys_fn = f"{name}.physics3.json"
     with open(os.path.join(model_dir, phys_fn), "w", encoding="utf-8") as f:
         json.dump(physics3, f, ensure_ascii=False, indent=2)
@@ -1047,6 +1058,7 @@ def compile_one_variant(
         "pivots_auto_derived": pivots,
         "mouth_anchor_form": mouth_anchor_form,
         "vowel_lipsync": vowel_lipsync,
+        "tail_parent": tail_parent_cfg,
         "flow_physics": flow_plan,
         "physics_verification": phys_report,
         "warnings": warnings_list,

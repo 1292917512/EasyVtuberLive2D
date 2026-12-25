@@ -452,7 +452,7 @@ def _build_calibration_waveforms(n_active: int = 240, n_decay: int = 180, dt: fl
     return waves
 
 
-def build_and_calibrate_physics3(active_phys_channels: Sequence[str], target_peak_ratio: float = 0.86) -> Tuple[Dict, Dict]:
+def build_and_calibrate_physics3(active_phys_channels: Sequence[str], target_peak_ratio: float = 0.86, tail_parent: str = "HeadZ") -> Tuple[Dict, Dict]:
     """Create a `.physics3.json` for all active channels on `[-1, 1]` and auto-calibrate `Scale` across both solvers."""
     # Format: (Name, inputs, out1, out2, r1, r2, mob, delay, acc, reflect_2, pos_norm_max, init_scale)
     specs: Dict[str, Tuple] = {
@@ -527,6 +527,15 @@ def build_and_calibrate_physics3(active_phys_channels: Sequence[str], target_pea
             "ParamJellyX", None, 5.0, 0.0, 0.81, 0.94, 2.60, False, 2.0, 1.0,
         ),
     }
+    if str(tail_parent) == "BodyRoot":
+        # Cat-tail mode: animal tail hangs on hips/lower back (BodyRoot), NOT on head (HeadZ).
+        # Drive pendulum purely from body rotation/tilt/pitch so head turns/nods do NOT swing the tail.
+        _, _, _p1_t, _p2_t, *_phys_t = specs["ponytail"]
+        specs["ponytail"] = (
+            "Cat Tail 2-Link",
+            [("ParamBodyAngleX", 75, "X", False), ("ParamBodyAngleZ", 75, "Angle", False), ("ParamBodyAngleY", 25, "X", False)],
+            _p1_t, _p2_t, *_phys_t,
+        )
     for s in "RL":
         _, inputs, _, _, *physics = specs["ponytail"]
         specs["ponytail_" + s] = (f"Tail {s} 2-Link", inputs, f"ParamTail{s}Swing1", f"ParamTail{s}Swing2", *physics)
