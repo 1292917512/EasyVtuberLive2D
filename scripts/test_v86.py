@@ -9,7 +9,7 @@ from PIL import Image
 from contract_dispatch import route_line_contract
 from feature_guard import localize
 from materials import apply
-from nb3_runner import cli_argv, LocalCLIError, NB3Runner, NB3Job
+from nb3_runner import cli_argv, LocalCLIError, NB3Runner, NB3Job, find_git_bash
 from postfit import match_tangents, fit_dict
 from psd_packager import PSDLayer
 
@@ -33,11 +33,11 @@ def run():
         text = "中文 $x\n保留 '引号' & 空格\n最后一行\n"
         prompt.write_bytes(text.encode())
         args = ['--model', 'mock', '--image', "D:/Offline Work/It's local.png", '--json']
-        blocked(lambda: cli_argv(str(cmd), shutil.which('bash'), prompt, args), LocalCLIError)
+        blocked(lambda: cli_argv(str(cmd), (find_git_bash() or shutil.which('bash')), prompt, args), LocalCLIError)
         shim.write_bytes(b'#!/usr/bin/env bash\nprintf "%s\\0" "$@"\n')
         shim.chmod(0o755)
         blocked(lambda: cli_argv(str(cmd), None, prompt, args), LocalCLIError)
-        bash = shutil.which('bash')
+        bash = (find_git_bash() or shutil.which('bash'))
         if bash:
             proc = subprocess.run(cli_argv(str(cmd), bash, prompt, args), capture_output=True, check=True)
             assert proc.stdout.decode().split('\0') == ['generate', text, *args, '']

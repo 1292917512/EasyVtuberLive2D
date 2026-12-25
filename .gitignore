@@ -28,3 +28,9 @@ live2dcubismcore.min.js
 .env.*
 .DS_Store
 Thumbs.db
+# Mengli fork local secrets & jobs
+secrets/
+aliyun_creds.json
+*.key
+jobs/
+job/

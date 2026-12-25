@@ -23,7 +23,7 @@ import subprocess
 import sys
 from typing import Dict, List, Optional
 
-VALID_BACKENDS = ("cohub", "gemini", "openai", "command", "manual")
+VALID_BACKENDS = ("cohub", "gemini", "openai", "command", "manual", "aliyun")
 
 
 def probe_generation_backends() -> Dict:

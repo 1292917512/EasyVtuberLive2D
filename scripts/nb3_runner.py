@@ -2,10 +2,11 @@
 """Platform-agnostic, high-concurrency Nano Banana 3 runner & aspect-locked macro crop utilities.
 
 Features:
-  * Pluggable image backends (`--backend gemini|openai|cohub|command|manual` or `NB3_BACKEND`):
+  * Pluggable image backends (`--backend gemini|openai|cohub|aliyun|command|manual` or `NB3_BACKEND`):
       - `gemini`  : Direct REST call to Google Gemini API (`GEMINI_API_KEY` + explicit `NB3_MODEL`/`--model`).
       - `openai`  : OpenAI-compatible multimodal endpoint (`NB3_API_BASE` + `NB3_API_KEY` + explicit `NB3_MODEL`/`--model`).
       - `cohub`   : Cohub CLI adapter when `cohub` is installed and authenticated.
+      - `aliyun`  : Aliyun DashScope native multimodal image API (`qwen-image-3.0-pro` default; ALIYUN_API_KEY / DASHSCOPE_API_KEY).
       - `command` : Custom shell template via `NB3_CMD_TEMPLATE`.
       - `manual`  : Exports input crops + prompts for offline generation and resumes once PNGs exist.
     (No implicit `auto` backend guessing — the executing Agent investigates the environment and selects explicitly.)
@@ -41,6 +42,29 @@ from p1_core_ops import pm_crop_resize, pm_paste_box
 class LocalCLIError(RuntimeError):
     """Preflight/argument failure, never retry as rate limiting."""
 
+
+
+def find_git_bash() -> Optional[str]:
+    """Resolve a real Git Bash (never WSL system32\\bash.exe which mangles C:/ paths)."""
+    import shutil
+    from pathlib import Path as _P
+    candidates = []
+    for env_k in ("GIT_BASH", "GIT_INSTALL_ROOT"):
+        ev = os.environ.get(env_k)
+        if ev:
+            if env_k == "GIT_BASH":
+                candidates.append(_P(ev))
+            else:
+                candidates.append(_P(ev) / "bin" / "bash.exe")
+    candidates.append(_P(r"C:\Program Files\Git\bin\bash.exe"))
+    candidates.append(_P(r"C:\Program Files (x86)\Git\bin\bash.exe"))
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    which_b = shutil.which("bash")
+    if which_b and "system32" not in which_b.lower().replace("/", "\\"):
+        return which_b
+    return None
 
 def cli_argv(binary, bash, prompt_file, args):
     from pathlib import Path
@@ -243,7 +267,7 @@ def sanitize_nb3_transparency(rgba: np.ndarray, corner_patch: int = 12, tol: flo
 # ============================================================================
 # Pluggable Backend Adapters (Explicit Selection Only — No Implicit Guessing)
 # ============================================================================
-VALID_BACKENDS: Tuple[str, ...] = ("cohub", "gemini", "openai", "command", "manual")
+VALID_BACKENDS: Tuple[str, ...] = ("cohub", "gemini", "openai", "aliyun", "command", "manual")
 
 
 def resolve_backend(backend: Optional[str] = None) -> str:
@@ -420,7 +444,7 @@ class NB3Runner:
         for p in images:
             args += ["--image", str(p)]
         args += ["--param", f"aspect_ratio={aspect}", "--param", f"image_size={image_size}", "--timeout-ms", str(self.timeout_ms), "--json"]
-        cmd = cli_argv(shutil.which('cohub') or 'cohub', shutil.which('bash'), prompt_file, args)
+        cmd = cli_argv(shutil.which('cohub') or 'cohub', find_git_bash(), prompt_file, args)
         r = subprocess.run(cmd, capture_output=True, timeout=self.timeout_ms / 1000.0 + 90.0)
         out = r.stdout.decode("utf-8", "replace")
         stderr = r.stderr.decode('utf8', 'replace')
@@ -447,6 +471,101 @@ class NB3Runner:
                     if _valid_png(dst):
                         saved.append(dst)
         return data, saved
+
+    # ------------------------------------------------------------------ Backend 3.5: Aliyun DashScope (Mengli fork)
+    def _call_aliyun_rest(self, prompt: str, images: Sequence[str], aspect: str, image_size: str, dst_prefix: str) -> Tuple[Dict, List[str]]:
+        from io import BytesIO
+        from urllib.parse import urlparse
+        api_key = (
+            os.environ.get("ALIYUN_API_KEY", "").strip()
+            or os.environ.get("DASHSCOPE_API_KEY", "").strip()
+        )
+        creds_file = os.environ.get("ALIYUN_CREDS_FILE", "").strip()
+        cred_base = ""
+        if not api_key and creds_file and os.path.isfile(creds_file):
+            with open(creds_file, encoding="utf-8") as cf:
+                cc = json.loads(cf.read())
+            api_key = cc.get("api_key", "").strip()
+            cred_base = cc.get("base_url", "").strip()
+        if not api_key:
+            raise LocalCLIError("aliyun backend needs ALIYUN_API_KEY / DASHSCOPE_API_KEY or ALIYUN_CREDS_FILE")
+        raw_base = (
+            os.environ.get("ALIYUN_BASE_URL", "").strip()
+            or cred_base
+            or "https://dashscope.aliyuncs.com"
+        ).rstrip("/")
+        u = urlparse(raw_base)
+        api_url = f"{u.scheme}://{u.netloc}/api/v1/services/aigc/multimodal-generation/generation"
+        model = self.model or os.environ.get("ALIYUN_IMAGE_MODEL", "qwen-image-3.0-pro")
+
+        target_wh = None
+        content = []
+        for idx, p in enumerate(images[:3]):
+            im = Image.open(p)
+            if im.mode == "RGBA":
+                bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+                im = Image.alpha_composite(bg, im).convert("RGB")
+            else:
+                im = im.convert("RGB")
+            if idx == 0:
+                target_wh = im.size
+            w, h = im.size
+            max_edge = 2048
+            if max(w, h) > max_edge:
+                s = max_edge / float(max(w, h))
+                im = im.resize((max(2, int(round(w * s)) // 2 * 2), max(2, int(round(h * s)) // 2 * 2)), Image.LANCZOS)
+            buf = BytesIO()
+            im.save(buf, format="PNG")
+            content.append({"image": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")})
+        content.append({"text": prompt})
+
+        import time as _time
+        variants = [
+            {"n": 1, "watermark": False, "prompt_extend": False},
+            {"n": 1},
+        ]
+        last_err = ""
+        timeout_s = float(os.environ.get("ALIYUN_TIMEOUT", str(self.timeout_ms / 1000.0)))
+        for vi, params in enumerate(variants):
+            payload = {"model": model, "input": {"messages": [{"role": "user", "content": content}]}, "parameters": params}
+            req = urllib.request.Request(
+                api_url, data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                method="POST",
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if os.environ.get("ALIYUN_DIRECT", "1") == "1" else urllib.request.build_opener()
+            try:
+                with opener.open(req, timeout=timeout_s) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                urls = [
+                    item["image"]
+                    for ch in (data.get("output") or {}).get("choices", [])
+                    for item in (ch.get("message") or {}).get("content", []) or []
+                    if isinstance(item, dict) and item.get("image")
+                ]
+                if not urls:
+                    last_err = f"no image in response: {str(data)[:300]}"
+                    continue
+                src_u = urls[0]
+                if src_u.startswith("http://") or src_u.startswith("https://"):
+                    with opener.open(src_u, timeout=120) as rr:
+                        raw = rr.read()
+                else:
+                    raw = base64.b64decode(src_u.split(",", 1)[-1])
+                im = Image.open(BytesIO(raw)).convert("RGB")
+                raw_size = im.size
+                if target_wh and im.size != target_wh:
+                    im = im.resize(target_wh, Image.LANCZOS)
+                dst = f"{dst_prefix}_0.png"
+                im.save(dst, format="PNG")
+                return {"backend": "aliyun", "model": model, "variant": vi, "raw_size": list(raw_size), "saved_size": list(im.size)}, [dst] if _valid_png(dst) else []
+            except urllib.error.HTTPError as e:
+                last_err = f"HTTP {e.code}: {e.read().decode('utf-8', errors='ignore')[:300]}"
+                continue
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+                continue
+        raise RuntimeError(f"aliyun backend failed: {last_err}")
 
     # ------------------------------------------------------------------ Backend 4: Custom Command Template
     def _call_command_template(self, prompt_file: str, images: Sequence[str], aspect: str, image_size: str, dst_prefix: str) -> Tuple[Dict, List[str]]:
@@ -509,6 +628,8 @@ class NB3Runner:
                     meta, pngs = self._call_openai_compat(prompt_final, images, aspect, image_size, tmp_prefix)
                 elif self.backend == "cohub":
                     meta, pngs = self._call_cohub_cli(prompt_file, images, aspect, image_size, tmp_prefix)
+                elif self.backend == "aliyun":
+                    meta, pngs = self._call_aliyun_rest(prompt_final, images, aspect, image_size, tmp_prefix)
                 elif self.backend == "command":
                     meta, pngs = self._call_command_template(prompt_file, images, aspect, image_size, tmp_prefix)
                 else:
