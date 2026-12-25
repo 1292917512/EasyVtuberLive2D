@@ -496,7 +496,20 @@ class NB3Runner:
         ).rstrip("/")
         u = urlparse(raw_base)
         api_url = f"{u.scheme}://{u.netloc}/api/v1/services/aigc/multimodal-generation/generation"
-        model = self.model or os.environ.get("ALIYUN_IMAGE_MODEL", "qwen-image-3.0-pro")
+        model = (
+            (self.model if self.model and self.model != "aliyun" else "")
+            or os.environ.get("ALIYUN_IMAGE_MODEL", "").strip()
+            or "qwen-image-3.0-pro"
+        )
+        # Map aspect to a concrete DashScope size (area in [262144, 6553600], multiple of 64).
+        _SIZE_MAP = {
+            "1:1": "2048*2048",
+            "2:3": "1664*2496",
+            "3:2": "2496*1664",
+            "16:9": "2048*1152",
+            "9:16": "1152*2048",
+        }
+        req_size = _SIZE_MAP.get(str(aspect).strip(), None)
 
         target_wh = None
         content = []
@@ -520,9 +533,12 @@ class NB3Runner:
         content.append({"text": prompt})
 
         import time as _time
+        base_params = {"n": 1, "watermark": False, "prompt_extend": False}
+        if req_size:
+            base_params["size"] = req_size
         variants = [
-            {"n": 1, "watermark": False, "prompt_extend": False},
-            {"n": 1},
+            base_params,
+            {k: v for k, v in base_params.items() if k != "prompt_extend"},
         ]
         last_err = ""
         timeout_s = float(os.environ.get("ALIYUN_TIMEOUT", str(self.timeout_ms / 1000.0)))
@@ -561,6 +577,8 @@ class NB3Runner:
                 return {"backend": "aliyun", "model": model, "variant": vi, "raw_size": list(raw_size), "saved_size": list(im.size)}, [dst] if _valid_png(dst) else []
             except urllib.error.HTTPError as e:
                 last_err = f"HTTP {e.code}: {e.read().decode('utf-8', errors='ignore')[:300]}"
+                if vi + 1 < len(variants):
+                    _time.sleep(15.0)
                 continue
             except Exception as e:
                 last_err = f"{type(e).__name__}: {e}"
