@@ -1,4 +1,15 @@
 ---
+
+## 【本 Fork 专属契约】梦璃 × 标准流程（执行前优先阅读，不擅自改流程）
+
+> 优先级高于下文 Cohub / nano-banana-3 特定示例，但**官方各阶段步骤、停点审片与 P0 算法本身不改不绕**。
+
+1. **分工（主人定调 12-25）**：云端生图由梦璃在 **Mac 端通过自己的接口/模型池生成并亲眼验收**（如 `qwen-image-3.0-pro`），生成图经 SFTP 迁移到 **win-pc**（`D:\ServicesCenter\easyvtuberl2d\jobs\<角色>`）后执行 P0/P1.5/P2(THA4 3090)/P3 本地计算。`--backend aliyun`（Fork 原生封装）保留用于 win-pc 直调阿里或离线测试，但正式做形象默认走「Mac 生图 → 迁移 win-pc」。
+2. **P-1 母版（严格按官方构图与画质）**：正面平视、全身完整四周留边、双手清晰展开不遮挡胸腰接缝；浅银发/白衣服角色**必须用纯绿幕 `#00FF00` 背景**。官方要求 4K（`3328×4992`）锐度——若生图后端 i2i 面积受限（阿里 `qwen-image-3.0-pro` 实测 i2i 上限 **6,553,600 像素**，2:3 最大直出 `2048×3072`，尺寸须为偶数且推荐 64 整除，**串行调用稳定、并发易触发 300s 超时或 HTTP 400**），超分须在未抠图状态下用超分模型补足锐度，**严禁低分或插值放大图直接抠底**。
+3. **P0 抠底（只用官方 `scripts/p0_matte_defringe.py`，不改不换）**：白底抠白衣会穿透（白围裙/白袜被误抠成洞），**统一用绿幕母版让官方 `_matte_chroma_green` 脊线反解处理**（实测白围裙/白丝袜/白发高光 0 穿洞、无绿边）。`BiRefNet` 按官方规范仅作封闭负空间辅助先验，**绝不用其软遮罩替代官方抠图结果**。产出 `matte_preview.png` 后必须亲眼看三底与发丝细节确认无误再进 Wave 0。
+4. **P1 标准停点**：Wave 0 `p1_parse_color_id.py` → 审 `color_id_preview.png` 与 `ownership.json`（设 `reviewed: true` 跑 `review_plan.py`，`part_notes` 写入梦璃英文造型约束）→ `p1_pipeline.py --stop-after wave1a` **M0 停点审片**并先验证层叠像素对齐 → 通过后再全量。**异色瞳约束**：画面左（角色右）金瞳、画面右（角色左）蓝瞳，全链路英文提示写死 `viewer's LEFT eye is amber GOLD, viewer's RIGHT eye is bright sky BLUE, never swap`。
+
+
 name: easyvtuber-live2d
 description: 单张二次元角色图或从零生图 → 4K 工业级分层 PSD 三件套（P-1 → P1.5），或继续经 THA4 非刚性九轴/五官蒸馏（P2）与 VTS 五元音/表现力物理原生编译（P3）交付完整 Live2D / VTube Studio 模型；亦支持由既有分层 PSD 直接构建模型。
 ---

@@ -1,3 +1,6 @@
+> **梦璃自用定制 Fork**（`1292917512/EasyVtuberLive2D`，与主人共同维护）：本分支在原作者 `yuyuyzl/EasyVtuberLive2D` 基础上内置了**可选的阿里 `--backend aliyun`（`qwen-image-3.0-pro`）后端**与 Windows Git Bash 防 WSL 劫持修复，并固定了**严格遵循官方 P-1→P0→P1→P1.5→P2→P3 标准流程**的执行口径（云端生图在 Mac 端由梦璃生成并验收后迁移至 win-pc；抠底统一用官方原版 `scripts/p0_matte_defringe.py`，浅色系/白衣角色走纯绿幕脊线反解）。
+> 详细运行契约见 **[README_MENGLI.md](./README_MENGLI.md)**；下文为原作者上游说明。
+
 # EasyVtuberLive2D
 
 <p align="center">
